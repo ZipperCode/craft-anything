@@ -246,6 +246,8 @@ impl Activity {
                     state.last = Some(action);
                 }
                 AgentEvent::ConsentNeeded { title, .. } => new.push((LineKind::Note, format!("Asking permission: {title}"))),
+                AgentEvent::InteractivePrompt { title, .. } => new.push((LineKind::Note, format!("Waiting for decision: {title}"))),
+                AgentEvent::DeliveryReceipt { receipt } => new.push((LineKind::Note, receipt.summary.clone())),
                 // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
                 AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. } => {
                     state.going.clear();

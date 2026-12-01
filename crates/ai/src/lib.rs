@@ -25,12 +25,14 @@ pub mod openai;
 mod pace;
 pub mod price;
 pub mod prompt;
+pub mod protocol_leak;
 pub mod providers;
 pub mod raw;
 pub mod rebuild;
+pub mod receipt;
+pub mod skills;
 pub mod ssh;
 pub mod window;
-
 pub use agent::FULL_TOOLS_BUDGET;
 pub use billing::{Billing, SignIn, billing_of};
 pub use cli_agents::models::{AgentModel, ModelContext};
@@ -447,6 +449,39 @@ pub struct Detected {
     /// True when a key is still needed before it works.
     pub needs_key: bool,
 }
+/// Kind of structured user interaction requested by the agent loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptKind {
+    Approval,
+    Choice,
+    Input,
+}
+
+/// Structured answer submitted via [`Conversation::answer_prompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptResponse {
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl PromptResponse {
+    pub fn approve() -> Self {
+        Self { approved: true, selected: None, text: None }
+    }
+
+    pub fn deny(reason: impl Into<String>) -> Self {
+        let r = reason.into();
+        Self { approved: false, selected: None, text: if r.is_empty() { None } else { Some(r) } }
+    }
+
+    pub fn choose(option: impl Into<String>) -> Self {
+        Self { approved: true, selected: Some(option.into()), text: None }
+    }
+}
 
 /// Events the UI renders, in order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -513,6 +548,22 @@ pub enum AgentEvent {
         call_id: Option<String>,
         text: String,
     },
+    /// Structured interactive prompt (e.g. high-risk approval gate or user choice).
+    /// Answer with [`Conversation::answer_prompt`] (or [`Conversation::answer_consent`] for approval).
+    InteractivePrompt {
+        request_id: String,
+        kind: PromptKind,
+        title: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_option: Option<String>,
+    },
+    /// End-of-turn reconciled delivery receipt for workflows touched in this turn.
+    DeliveryReceipt {
+        receipt: receipt::DeliveryReceipt,
+    },
 }
 
 /// A chat with the agent about the current session.
@@ -553,6 +604,14 @@ pub trait Conversation: Send {
     fn refuse_consent(&mut self, call_id: &str, why: &str) {
         let _ = why;
         self.answer_consent(call_id, false);
+    }
+    /// Answer a structured [`AgentEvent::InteractivePrompt`].
+    fn answer_prompt(&mut self, request_id: &str, response: PromptResponse) {
+        self.answer_consent(request_id, response.approved);
+    }
+    /// Inject mid-run steering guidance into a running conversation without waiting for turn end.
+    fn steer(&mut self, guidance: &str) {
+        let _ = guidance;
     }
     fn stop(&mut self);
     fn is_busy(&self) -> bool;

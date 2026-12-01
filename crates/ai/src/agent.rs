@@ -9,17 +9,20 @@ use crate::context;
 use crate::model::{Block, ChatModel, Delta, Effort, Msg, Speaker, Stop, StopReason, ToolDef, TurnRequest, Usage};
 use crate::price::{self, Meter};
 use crate::prompt;
-use crate::{AgentEvent, Conversation, TurnFailure};
-use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Engine, Registry, ToolOutput, Toolset};
+use crate::protocol_leak;
+use crate::receipt::{self, DeliveryReceipt, WorkflowProgressSnapshot};
+use crate::skills::{self, SkillDoc, SkillSelectionContext};
+use crate::{AgentEvent, Conversation, PromptKind, PromptResponse, TurnFailure};
+use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Effects, Engine, Registry, ToolOutput, Toolset};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
-
 /// Byte budget for one tool result sent to the model.
 pub const RESULT_BUDGET: usize = 16 * 1024;
 /// Default most model turns per user message.
@@ -34,8 +37,43 @@ const BUILD_COMMAND_TOOL: &str = "build_command_run";
 /// stops (#399: a model wrote code against APIs that don't exist, never got it to compile, and
 /// spent 9.4M tokens in one stage). Each failed build sends the whole conversation again.
 pub const MAX_FAILED_BUILDS: u32 = 25;
+/// Default maximum bounded auto-advance continuations for unfinished low-risk workflow steps.
+pub const DEFAULT_AUTO_ADVANCE_MAX: u32 = 3;
+/// Default maximum bounded recovery turns for un-decoded tool protocol leaks.
+pub const DEFAULT_PROTOCOL_LEAK_MAX: u32 = 2;
+/// Default maximum automatic retries for retryable transient/rate-limited model errors when no
+/// side effects have occurred in the current turn.
+pub const DEFAULT_TRANSIENT_RETRY_MAX: u32 = 2;
+/// Default consecutive zero-progress tool turns before tripping the circuit breaker.
+pub const DEFAULT_ZERO_PROGRESS_LIMIT: u32 = 4;
+/// Default consecutive identical tool failures before tripping the circuit breaker.
+pub const DEFAULT_REPEAT_FAILURE_LIMIT: u32 = 3;
+/// Restricted read-only meta-tool for paginating spilled tool outputs.
+pub const READ_TOOL_ARTIFACT_NAME: &str = "read_tool_artifact";
 
-/// What the loop needs from the engine (a trait so tests can inject behaviour).
+/// Returns true when a tool carries high-risk effects or performs a core approval / protected
+/// artifact deletion that MUST hard-block silent auto-advance and require explicit user approval.
+pub fn is_high_risk_tool(id: &str, effects: Effects) -> bool {
+    let high_risk = Effects::WRITES_FILESYSTEM.union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::MUTATES_DEVICE).union(Effects::MAY_DISCARD_DATA);
+    effects.intersects(high_risk) || matches!(id, "core_workflow_acceptance_waive" | "core_workflow_dependency_approve" | "project_artifact_clean")
+}
+
+/// Returns true when running a tool may have produced external/persistent side effects, meaning
+/// subsequent transient model errors MUST NOT be blindly retried.
+fn tool_may_have_side_effects(id: &str, effects: Effects) -> bool {
+    if matches!(id, "list_toolsets" | "enable_toolset" | READ_TOOL_ARTIFACT_NAME) {
+        return false;
+    }
+    let mutating = Effects::MUTATES_TARGET
+        .union(Effects::WRITES_FILESYSTEM)
+        .union(Effects::LAUNCHES_PROCESS)
+        .union(Effects::ACCESSES_NETWORK)
+        .union(Effects::EXECUTES_FOREIGN_CODE)
+        .union(Effects::MUTATES_DEVICE)
+        .union(Effects::MAY_DISCARD_DATA);
+    effects.intersects(mutating) || matches!(id, "core_workflow_acceptance_waive" | "core_workflow_dependency_approve" | "project_artifact_clean")
+}
+
 pub trait ToolHost: Send + Sync {
     /// Tool definitions for the enabled toolsets (without the meta-tools).
     fn tools(&self, enabled: &BTreeSet<Toolset>) -> Vec<ToolDef>;
@@ -55,6 +93,56 @@ pub trait ToolHost: Send + Sync {
     /// Detach a build workspace's `investigation.cany` from the engine session before a non-build
     /// chat reads or writes investigation state (#2341).
     fn detach_workspace_investigation(&self) {}
+    /// Declared side effects for a tool ID (used for high-risk blocking and retry safety).
+    fn effects(&self, _id: &str) -> Effects {
+        Effects::READ_ONLY
+    }
+    /// Target/workflow/evidence context for target-aware skill and toolset routing.
+    fn skill_context(&self, user_intent: &str) -> SkillSelectionContext {
+        SkillSelectionContext { user_intent: user_intent.to_string(), ..Default::default() }
+    }
+    /// Configuration directory containing optional user custom skills (`<config_dir>/skills/`).
+    fn config_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Directory where oversized tool outputs are spilled for paginated readback.
+    fn spill_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Compact summary of active domain workflows for the dynamic system prompt tail.
+    fn workflow_summary(&self) -> Option<String> {
+        None
+    }
+    /// Compact summary of the current evidence ledger for the dynamic system prompt tail.
+    fn evidence_summary(&self) -> Option<String> {
+        None
+    }
+    /// Progress snapshot for workflows touched in the current turn.
+    fn workflow_progress(&self, _touched: &BTreeSet<String>) -> WorkflowProgressSnapshot {
+        WorkflowProgressSnapshot::default()
+    }
+    /// Reconcile (and persist, when backed by a project) a [`DeliveryReceipt`] for the workflows
+    /// touched in this turn.
+    fn reconcile_delivery_receipt(&self, touched: &BTreeSet<String>) -> DeliveryReceipt {
+        let mut r = DeliveryReceipt { workflow_bound: !touched.is_empty(), touched_workflow_ids: touched.iter().cloned().collect(), ..Default::default() };
+        if touched.is_empty() {
+            r.acceptance.unbound = 1;
+            r.acceptance.items.push(receipt::AcceptanceAuditItem {
+                workflow_id: None,
+                step_id: None,
+                criterion_id: "unbound".into(),
+                title: "No domain workflow bound".into(),
+                subject: "session".into(),
+                status: receipt::AcceptanceAuditStatus::Unbound,
+                evidence_ids: Vec::new(),
+                reason: "No domain workflow was touched in this turn; acceptance is unbound and not assumed satisfied.".into(),
+            });
+            r.summary = "Delivery receipt: unbound (no domain workflow touched in this turn; goal acceptance not assumed satisfied).".into();
+        } else {
+            r.summary = format!("Delivery receipt [{}]: reconciled without engine session.", r.touched_workflow_ids.join(", "));
+        }
+        r
+    }
 }
 
 /// The real host: the engine.
@@ -155,6 +243,109 @@ impl ToolHost for EngineHost {
     fn title(&self, id: &str) -> String {
         self.0.registry().get(id).map(|s| s.title.to_string()).unwrap_or_else(|| id.to_string())
     }
+
+    fn effects(&self, id: &str) -> Effects {
+        self.0.registry().get(id).map(|s| s.effects).unwrap_or(Effects::READ_ONLY)
+    }
+
+    fn skill_context(&self, user_intent: &str) -> SkillSelectionContext {
+        let mut ctx = SkillSelectionContext { user_intent: user_intent.to_string(), ..Default::default() };
+        let Some(s) = self.0.try_session() else {
+            return ctx;
+        };
+        for open in s.targets() {
+            ctx.target_kinds.push(open.target.kind);
+            ctx.target_names.push(open.target.name.clone());
+        }
+        if let Ok(workflows) = craft_anything_engine::workflow::list_workflows(&s) {
+            for wf in workflows {
+                if let Some(fmt) = wf.target_format {
+                    ctx.workflow_formats.push(fmt);
+                }
+            }
+        }
+        for ev in s.ledger().take(20) {
+            ctx.evidence_hints.push(ev.operation.clone());
+            if !ev.summary.is_empty() {
+                ctx.evidence_hints.push(ev.summary.clone());
+            }
+            if let Some(sub) = &ev.observation_subject {
+                ctx.evidence_hints.push(sub.clone());
+            }
+        }
+        ctx
+    }
+
+    fn config_dir(&self) -> Option<PathBuf> {
+        self.0.try_session().map(|s| s.config_dir())
+    }
+
+    fn spill_dir(&self) -> Option<PathBuf> {
+        self.0
+            .try_session()
+            .map(|s| if let Some(project) = &s.project { project.root.join("investigation").join("tool_spills") } else { s.config_dir().join("tool_spills") })
+    }
+
+    fn workflow_summary(&self) -> Option<String> {
+        let s = self.0.try_session()?;
+        let Ok(workflows) = craft_anything_engine::workflow::list_workflows(&s) else { return None };
+        if workflows.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = workflows
+            .into_iter()
+            .take(8)
+            .map(|wf| {
+                let done = wf.steps.iter().filter(|st| st.status == craft_anything_engine::workflow::WorkflowStepStatus::Completed).count();
+                format!("- {} ({}): gate {}, {}/{} steps completed", wf.id, wf.title, wf.current_gate.as_str(), done, wf.steps.len())
+            })
+            .collect();
+        Some(lines.join("\n"))
+    }
+
+    fn evidence_summary(&self) -> Option<String> {
+        let s = self.0.try_session()?;
+        let total = s.ledger_len();
+        if total == 0 {
+            return None;
+        }
+        let latest: Vec<String> = s
+            .ledger()
+            .take(6)
+            .map(|ev| {
+                let sum = if ev.summary.is_empty() { ev.operation.as_str() } else { ev.summary.as_str() };
+                format!("- {}: {} ({})", ev.id, ev.operation, sum.chars().take(100).collect::<String>())
+            })
+            .collect();
+        Some(format!("Total in-memory evidence records: {total}\n{}", latest.join("\n")))
+    }
+
+    fn workflow_progress(&self, touched: &BTreeSet<String>) -> WorkflowProgressSnapshot {
+        if touched.is_empty() {
+            return WorkflowProgressSnapshot::default();
+        }
+        let Some(s) = self.0.try_session() else {
+            return WorkflowProgressSnapshot::default();
+        };
+        receipt::snapshot_workflow_progress(&s, touched)
+    }
+
+    fn reconcile_delivery_receipt(&self, touched: &BTreeSet<String>) -> DeliveryReceipt {
+        let (mut rec, receipts_dir) = {
+            let Some(s) = self.0.try_session() else {
+                return DeliveryReceipt { workflow_bound: false, summary: "Delivery receipt unavailable: session locked.".into(), ..Default::default() };
+            };
+            let rec = receipt::reconcile_delivery_receipt(&s, touched);
+            let dir = s.project.as_ref().map(|p| p.root.join("investigation").join("receipts"));
+            (rec, dir)
+        };
+        if let Some(dir) = receipts_dir
+            && let Err(e) = receipt::persist_delivery_receipt(&dir, &mut rec)
+        {
+            log::warn!("couldn't persist delivery receipt in {}: {}", dir.display(), e.message);
+        }
+        rec
+    }
 }
 
 /// The engine with only the tools that change nothing: no files written, nothing started, no
@@ -198,6 +389,30 @@ impl ToolHost for ReadOnlyHost {
     }
     fn title(&self, id: &str) -> String {
         self.0.title(id)
+    }
+    fn effects(&self, id: &str) -> Effects {
+        self.0.effects(id)
+    }
+    fn skill_context(&self, user_intent: &str) -> SkillSelectionContext {
+        self.0.skill_context(user_intent)
+    }
+    fn config_dir(&self) -> Option<PathBuf> {
+        self.0.config_dir()
+    }
+    fn spill_dir(&self) -> Option<PathBuf> {
+        self.0.spill_dir()
+    }
+    fn workflow_summary(&self) -> Option<String> {
+        self.0.workflow_summary()
+    }
+    fn evidence_summary(&self) -> Option<String> {
+        self.0.evidence_summary()
+    }
+    fn workflow_progress(&self, touched: &BTreeSet<String>) -> WorkflowProgressSnapshot {
+        self.0.workflow_progress(touched)
+    }
+    fn reconcile_delivery_receipt(&self, touched: &BTreeSet<String>) -> DeliveryReceipt {
+        self.0.reconcile_delivery_receipt(touched)
     }
 }
 
@@ -243,16 +458,78 @@ pub fn compact(out: &ToolOutput) -> (String, String, Option<String>) {
     }
 }
 
+/// Compact a tool output, spilling raw outputs larger than [`RESULT_BUDGET`] to disk instead of
+/// silently dropping bytes, so full output and evidence references remain paginated and auditable.
+fn compact_with_spill(tool: &str, out: &ToolOutput, spills: &context::SpillStore) -> (String, String, Option<String>, bool) {
+    match out {
+        ToolOutput::Evidence(ev) => {
+            let mut v = ev.summary_view();
+            let result_text = ev.result.to_string();
+            let summary_len = v.to_string().len();
+            let mut did_spill = false;
+            if let Some(o) = v.as_object_mut() {
+                if result_text.len() + summary_len <= RESULT_BUDGET {
+                    o.insert("result".into(), ev.result.clone());
+                } else if let Ok(spilled) = spills.spill(tool, &result_text) {
+                    did_spill = true;
+                    o.insert("spilled".into(), json!(true));
+                    o.insert("artifact_id".into(), json!(spilled.artifact_id));
+                    o.insert("artifact_path".into(), json!(spilled.artifact_path));
+                    o.insert("total_bytes".into(), json!(spilled.total_bytes));
+                    o.insert("total_lines".into(), json!(spilled.total_lines));
+                    o.insert("result_preview".into(), json!(spilled.preview));
+                    o.insert(
+                        "note".into(),
+                        json!("Result exceeded budget and was spilled in full to artifact_path. Page with read_tool_artifact {artifact_path, start_line, limit_lines} or core_evidence_show {evidence_id}."),
+                    );
+                } else {
+                    o.insert("result_preview".into(), json!(truncate_json(&ev.result, RESULT_BUDGET.saturating_sub(summary_len).max(512))));
+                    o.insert(
+                        "note".into(),
+                        json!("Result is large: this is a preview. Page with offset/limit, or get the full record with core_evidence_show {evidence_id}."),
+                    );
+                }
+            }
+            let summary = if ev.summary.is_empty() { ev.operation.clone() } else { ev.summary.clone() };
+            (truncate_json(&v, RESULT_BUDGET + 1024), summary, Some(ev.id.clone()), did_spill)
+        }
+        ToolOutput::Value(v) => {
+            let raw = out.to_json().to_string();
+            let summary: String = v.to_string().chars().take(160).collect();
+            if raw.len() <= RESULT_BUDGET {
+                (raw, summary, None, false)
+            } else if let Ok(spilled) = spills.spill(tool, &raw) {
+                let env = json!({
+                    "spilled": true,
+                    "artifact_id": spilled.artifact_id,
+                    "artifact_path": spilled.artifact_path,
+                    "total_bytes": spilled.total_bytes,
+                    "total_lines": spilled.total_lines,
+                    "preview_bytes": spilled.preview_bytes,
+                    "preview": spilled.preview,
+                    "note": "Output exceeded budget and was spilled in full to artifact_path. Use read_tool_artifact {artifact_path, start_line, limit_lines} to read further pages."
+                });
+                (truncate_json(&env, RESULT_BUDGET), summary, None, true)
+            } else {
+                (truncate_json(&out.to_json(), RESULT_BUDGET), summary, None, false)
+            }
+        }
+    }
+}
+
 fn error_text(e: &ToolError) -> String {
     serde_json::to_string(&json!({"error": e})).unwrap_or_else(|_| e.message.clone())
 }
 
 /// Consent waiters shared between the worker and the UI-facing handle.
 type Waiters = Arc<Mutex<HashMap<String, Sender<Answer>>>>;
+/// Structured interactive prompt waiters shared between the worker and the caller handle.
+type PromptWaiters = Arc<Mutex<HashMap<String, Sender<PromptResponse>>>>;
+/// Mid-run steering queue shared between the caller handle and the running worker loop.
+type SteeringQueue = Arc<Mutex<VecDeque<String>>>;
 
 /// A consent answer: allowed, or refused, with why when nobody was asked (`None`: the person said no).
 type Answer = Result<(), Option<String>>;
-
 /// One model with its display name (a link in a fallback chain).
 pub struct ModelSlot {
     pub name: String,
@@ -294,6 +571,20 @@ pub struct LoopConfig {
     /// Detach any build workspace `investigation.cany` attached to the engine session before
     /// reading or writing investigation state in this chat (#2341).
     pub detach_workspace_investigation: bool,
+    /// Maximum bounded auto-advance continuations for unfinished low-risk workflow steps.
+    pub auto_advance_max: u32,
+    /// Maximum bounded recovery attempts for un-decoded tool protocol leaks.
+    pub protocol_leak_max: u32,
+    /// Maximum retries for retryable transient/rate-limited model errors when no side effects ran.
+    pub transient_retry_max: u32,
+    /// Consecutive zero-progress turns before the circuit breaker stops the loop.
+    pub zero_progress_limit: u32,
+    /// Consecutive identical tool failures before the circuit breaker stops the loop.
+    pub repeat_failure_limit: u32,
+    /// Optional override for the artifact spill directory (falls back to host or a temp directory).
+    pub spill_dir: Option<PathBuf>,
+    /// Optional override for the custom skill config directory (falls back to host config dir).
+    pub skill_config_dir: Option<PathBuf>,
 }
 
 impl Default for LoopConfig {
@@ -309,6 +600,13 @@ impl Default for LoopConfig {
             logs: None,
             notes: None,
             detach_workspace_investigation: false,
+            auto_advance_max: DEFAULT_AUTO_ADVANCE_MAX,
+            protocol_leak_max: DEFAULT_PROTOCOL_LEAK_MAX,
+            transient_retry_max: DEFAULT_TRANSIENT_RETRY_MAX,
+            zero_progress_limit: DEFAULT_ZERO_PROGRESS_LIMIT,
+            repeat_failure_limit: DEFAULT_REPEAT_FAILURE_LIMIT,
+            spill_dir: None,
+            skill_config_dir: None,
         }
     }
 }
@@ -410,10 +708,16 @@ pub struct AgentLoop {
     system: Option<String>,
     /// Whether `system` was written for the lean tool list (no memory steps).
     system_lean: bool,
+    /// Currently selected target-aware skills embedded in `system`.
+    selected_skills: Vec<SkillDoc>,
+    selected_skill_ids: Vec<String>,
+    last_user_intent: String,
     enabled: BTreeSet<Toolset>,
     cfg: LoopConfig,
     events: Sender<AgentEvent>,
     waiters: Waiters,
+    prompt_waiters: PromptWaiters,
+    steering: SteeringQueue,
     stop: Stop,
     cancel: Arc<Mutex<CancelToken>>,
     pub meter: Meter,
@@ -424,6 +728,16 @@ pub struct AgentLoop {
     failure: Arc<Mutex<Option<TurnFailure>>>,
     /// Build commands that failed in a row in this step (see [`MAX_FAILED_BUILDS`]).
     failed_builds: u32,
+    /// Session-scoped spill store for oversized tool results.
+    spills: context::SpillStore,
+    spills_created: usize,
+    /// Domain workflow IDs touched during the current user turn (only these are reconciled).
+    touched_workflows: BTreeSet<String>,
+    /// True once any tool with potential side effects has executed in the current turn.
+    turn_had_side_effects: bool,
+    /// True while inside an automatic low-risk continuation step.
+    auto_advancing: bool,
+    prompt_seq: AtomicU64,
     /// Context windows servers said they have, by chain position: a request that didn't fit
     /// tells us the real size (#962), which may be smaller than the budget we assumed.
     server_windows: BTreeMap<usize, u64>,
@@ -466,7 +780,41 @@ impl AgentLoop {
         self.cfg.lean_for_local && self.chain.get(self.current).is_some_and(|s| offers_lean(s.tools, s.local, self.context_budget()))
     }
 
-    /// Write the system prompt, or write it again when the tool list it was written for changed:
+    /// Select target-aware skills and auto-enable their domain toolsets from current session
+    /// targets, workflows, evidence, and user intent.
+    fn apply_target_aware_skills(&mut self, user_intent: &str) {
+        let lean = self.lean();
+        let config_dir = self.cfg.skill_config_dir.clone().or_else(|| self.host.config_dir());
+        let catalog = skills::load_skill_catalog(config_dir.as_deref());
+        let mut ctx = self.host.skill_context(user_intent);
+        ctx.lean_builder = lean;
+        let selection = skills::select_skills(&catalog, &ctx);
+        let available: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
+        let mut newly_enabled = Vec::new();
+        for ts in &selection.toolsets {
+            if available.contains(ts) && self.enabled.insert(*ts) {
+                newly_enabled.push(ts.id());
+            }
+        }
+        let new_ids: Vec<String> = selection.skills.iter().map(|s| s.id.clone()).collect();
+        if new_ids != self.selected_skill_ids {
+            self.selected_skills = selection.skills;
+            self.selected_skill_ids = new_ids.clone();
+            self.system = None;
+            if !new_ids.is_empty() || !newly_enabled.is_empty() {
+                self.host.journal(
+                    "skills",
+                    json!({
+                        "selected": new_ids,
+                        "enabled_toolsets": newly_enabled,
+                        "reasons": selection.reasons,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Write the system prompt, or write it again when the tool list or selected skills changed:
     /// its memory steps follow the list, and Auto's choice can change once the server says how
     /// large its window is (Ollama and LM Studio say so only after the first turn).
     fn fit_system(&mut self) {
@@ -483,7 +831,19 @@ impl AgentLoop {
             self.last_history_estimate = 0;
         }
         let inv = self.host.investigation();
-        self.system = Some(prompt::system_prompt(self.cfg.beginner, self.host.clean_room(), &inv, !lean));
+        let wf_summary = if lean { None } else { self.host.workflow_summary() };
+        let ev_summary = if lean { None } else { self.host.evidence_summary() };
+        let skills_slice: &[SkillDoc] = if lean { &[] } else { &self.selected_skills };
+        self.system = Some(prompt::build_system_prompt(&prompt::PromptContext {
+            beginner: self.cfg.beginner,
+            clean_room: self.host.clean_room(),
+            memory: !lean,
+            rebuild: self.cfg.lean_for_local,
+            skills: skills_slice,
+            investigation: &inv,
+            workflow_summary: wf_summary.as_deref(),
+            evidence_summary: ev_summary.as_deref(),
+        }));
         self.system_lean = lean;
         if self.cfg.lean_for_local
             && let Some(slot) = self.chain.get(self.current)
@@ -508,9 +868,37 @@ impl AgentLoop {
             description: "Enable a toolset so its tools become available from the next step on. Use list_toolsets to see the ids.".into(),
             schema: json!({"type": "object", "properties": {"toolset": {"type": "string", "enum": self.host.toolsets().iter().map(|t| t.id()).collect::<Vec<_>>()}}, "required": ["toolset"]}),
         });
+        if !self.lean() || self.spills_created > 0 {
+            tools.push(ToolDef {
+                name: READ_TOOL_ARTIFACT_NAME.into(),
+                description: "Read a paginated line slice of an oversized tool output spilled to disk during this session.".into(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "artifact_path": {"type": "string", "description": "Path returned in a spilled tool output envelope."},
+                        "start_line": {"type": "integer", "minimum": 1, "description": "1-based starting line number (default 1)."},
+                        "limit_lines": {"type": "integer", "minimum": 1, "maximum": context::SPILL_MAX_LIMIT_LINES, "description": "Number of lines to read (default 80)."}
+                    },
+                    "required": ["artifact_path"]
+                }),
+            });
+        }
         crate::anthropic::sorted(tools)
     }
 
+    fn drain_steering(&self) -> Vec<String> {
+        let mut q = self.steering.lock().unwrap_or_else(PoisonError::into_inner);
+        q.drain(..).collect()
+    }
+
+    fn has_pending_steering(&self) -> bool {
+        !self.steering.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
+    fn format_steering_message(items: &[String]) -> String {
+        let body = items.join("\n");
+        format!("[Steering guidance from user during active run]\n{body}")
+    }
     /// Handle one user message to completion.
     pub fn handle(&mut self, text: &str) {
         self.handle_turn(Some(text));
@@ -526,20 +914,45 @@ impl AgentLoop {
             self.host.detach_workspace_investigation();
         }
         if let Some(text) = text {
+            self.last_user_intent = text.to_string();
             self.host.journal("user_message", json!({"text": crate::journal_text(text)}));
-        }
-        if let Some(text) = text {
             context::push_user_text(&mut self.history, text);
         }
+        let intent = self.last_user_intent.clone();
+        self.apply_target_aware_skills(&intent);
+
         let max_turns = self.chain.get(self.current).map(|s| s.max_turns).unwrap_or(DEFAULT_MAX_TURNS).max(1);
         let mut msg_usage = Usage::default();
         let mut msg_cost: Option<f64> = Some(0.0);
         let mut turns = 0u32;
         self.failed_builds = 0;
+        self.touched_workflows.clear();
+        self.turn_had_side_effects = false;
+        self.auto_advancing = false;
+
+        let mut auto_advance_count = 0u32;
+        let mut blocked_nudge_count = 0u32;
+        let mut protocol_leak_count = 0u32;
+        let mut consecutive_zero_progress = 0u32;
+        let mut last_failure_sig: Option<String> = None;
+        let mut consecutive_same_failure = 0u32;
+        let mut seen_tool_outcomes: HashSet<String> = HashSet::new();
+        let mut aborted_or_failed = false;
+
         loop {
             if self.stop.is_stopped() {
                 self.emit(AgentEvent::Status { text: "Stopped.".into() });
+                aborted_or_failed = true;
                 break;
+            }
+            // Drain any mid-run steering guidance before the next model turn.
+            let pending_steer = self.drain_steering();
+            if !pending_steer.is_empty() {
+                let formatted = Self::format_steering_message(&pending_steer);
+                self.host.journal("steering", json!({"messages": pending_steer}));
+                self.emit(AgentEvent::Status { text: "Applied mid-run steering guidance.".into() });
+                context::push_user_text(&mut self.history, &formatted);
+                self.auto_advancing = false;
             }
             if turns >= max_turns && self.cfg.lean_for_local {
                 // A builder still at work isn't failing: the build's checks say what is left (#2251).
@@ -552,17 +965,24 @@ impl AgentLoop {
                     remediation: Some("Ask it to continue, or narrow the question.".into()),
                     log: None,
                 });
+                aborted_or_failed = true;
                 break;
             }
             turns += 1;
             // Ask the server for its window before choosing the tools, so Auto chooses from it.
             self.ask_window();
-            let Some(result) = self.one_turn(&mut msg_usage, &mut msg_cost) else { break };
+            let Some(result) = self.one_turn(&mut msg_usage, &mut msg_cost) else {
+                aborted_or_failed = true;
+                break;
+            };
             self.last_input = result.usage.input_tokens + result.usage.cache_read_tokens + result.usage.cache_write_tokens;
             self.last_history_estimate = context::estimate_tokens(&self.history).max(1);
             let (slot_name, local, model_id) = match self.chain.get(self.current) {
                 Some(s) => (s.name.clone(), s.local, result.model.clone()),
-                None => break,
+                None => {
+                    aborted_or_failed = true;
+                    break;
+                }
             };
             let cost = price::cost(&model_id, &result.usage, &self.cfg.prices, local);
             self.meter.add(result.usage, cost);
@@ -589,7 +1009,7 @@ impl AgentLoop {
                         log: None,
                     });
                     self.host.journal("error", json!({"kind": "refusal", "backend": slot_name}));
-                    // Drop the refused turn so the conversation stays usable.
+                    aborted_or_failed = true;
                     break;
                 }
                 StopReason::PauseTurn => {
@@ -602,11 +1022,21 @@ impl AgentLoop {
                 }
                 StopReason::ToolUse if !uses.is_empty() => {
                     self.history.push(result.message);
-                    let mut results = self.run_tools(&uses);
+                    let batch = self.run_tools(&uses, &mut seen_tool_outcomes);
+                    let mut results = batch.blocks;
                     // Notes the person added meanwhile go with the results, after them (every call
                     // keeps its result first); the build relays them to the feed as read.
                     if let Some(text) = self.cfg.notes.as_deref().and_then(|dir| crate::rebuild::notes::context(&crate::rebuild::notes::claim(dir))) {
                         results.push(Block::Text { text });
+                    }
+                    // Steering injected mid-batch goes directly after tool results so tool pairing stays valid.
+                    let mid_steer = self.drain_steering();
+                    if !mid_steer.is_empty() {
+                        let formatted = Self::format_steering_message(&mid_steer);
+                        self.host.journal("steering", json!({"messages": mid_steer}));
+                        self.emit(AgentEvent::Status { text: "Applied mid-run steering guidance.".into() });
+                        results.push(Block::Text { text: formatted });
+                        self.auto_advancing = false;
                     }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
                     self.save_transcript();
@@ -618,7 +1048,65 @@ impl AgentLoop {
                             ),
                             log: None,
                         });
+                        aborted_or_failed = true;
                         break;
+                    }
+                    if batch.had_malformed_tool_name {
+                        protocol_leak_count = protocol_leak_count.saturating_add(1);
+                        if protocol_leak_count > self.cfg.protocol_leak_max {
+                            self.emit(AgentEvent::Error {
+                                message: format!("Stopped after {} malformed tool-protocol calls (executed: false).", protocol_leak_count),
+                                remediation: Some("Retry with a different model or simplify the prompt.".into()),
+                                log: None,
+                            });
+                            aborted_or_failed = true;
+                            break;
+                        }
+                    }
+                    // Circuit breaker for repeated identical failures and consecutive zero-progress turns.
+                    // Build commands use their own MAX_FAILED_BUILDS bound above.
+                    if !batch.build_command_only {
+                        if let Some(sig) = batch.uniform_failure_sig {
+                            if last_failure_sig.as_deref() == Some(sig.as_str()) {
+                                consecutive_same_failure = consecutive_same_failure.saturating_add(1);
+                            } else {
+                                last_failure_sig = Some(sig);
+                                consecutive_same_failure = 1;
+                            }
+                        } else {
+                            last_failure_sig = None;
+                            consecutive_same_failure = 0;
+                        }
+
+                        if batch.made_progress {
+                            consecutive_zero_progress = 0;
+                        } else {
+                            consecutive_zero_progress = consecutive_zero_progress.saturating_add(1);
+                        }
+
+                        if self.cfg.repeat_failure_limit > 0 && consecutive_same_failure >= self.cfg.repeat_failure_limit {
+                            self.emit(AgentEvent::Error {
+                                message: format!(
+                                    "Circuit breaker tripped: identical tool failure repeated {} times in a row without recovery.",
+                                    consecutive_same_failure
+                                ),
+                                remediation: Some("Inspect the failing tool input or check setup capabilities before retrying.".into()),
+                                log: None,
+                            });
+                            self.host.journal("circuit_breaker", json!({"reason": "repeat_failure", "count": consecutive_same_failure}));
+                            aborted_or_failed = true;
+                            break;
+                        }
+                        if self.cfg.zero_progress_limit > 0 && consecutive_zero_progress >= self.cfg.zero_progress_limit {
+                            self.emit(AgentEvent::Error {
+                                message: format!("Circuit breaker tripped: {} consecutive turns made zero new progress.", consecutive_zero_progress),
+                                remediation: Some("Provide steering guidance or change strategy before retrying.".into()),
+                                log: None,
+                            });
+                            self.host.journal("circuit_breaker", json!({"reason": "zero_progress", "count": consecutive_zero_progress}));
+                            aborted_or_failed = true;
+                            break;
+                        }
                     }
                 }
                 StopReason::MaxTokens if !uses.is_empty() => {
@@ -640,13 +1128,158 @@ impl AgentLoop {
                     break;
                 }
                 _ => {
+                    let assistant_text = result.message.text();
                     self.history.push(result.message);
                     self.record_unrun_tools(&uses);
+
+                    // 1. Mid-run steering arriving before final stop keeps the loop going.
+                    let late_steer = self.drain_steering();
+                    if !late_steer.is_empty() {
+                        let formatted = Self::format_steering_message(&late_steer);
+                        self.host.journal("steering", json!({"messages": late_steer}));
+                        self.emit(AgentEvent::Status { text: "Applied mid-run steering guidance.".into() });
+                        context::push_user_text(&mut self.history, &formatted);
+                        self.auto_advancing = false;
+                        continue;
+                    }
+
+                    // 2. Protocol leak detection & bounded recovery (NEVER executes leaked text).
+                    if let Some(leak) = protocol_leak::detect_protocol_leak(&assistant_text) {
+                        protocol_leak_count = protocol_leak_count.saturating_add(1);
+                        let diag = protocol_leak::diagnostic_payload(&leak, protocol_leak_count as usize, self.cfg.protocol_leak_max as usize);
+                        self.host.journal("protocol_leak", diag.clone());
+                        self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::Note, call_id: None, text: diag.to_string() });
+                        if protocol_leak_count <= self.cfg.protocol_leak_max {
+                            self.emit(AgentEvent::Status {
+                                text: format!(
+                                    "Detected unexecuted tool-protocol markup (executed: false); requesting structured retry ({}/{})…",
+                                    protocol_leak_count, self.cfg.protocol_leak_max
+                                ),
+                            });
+                            let nudge = protocol_leak::format_recovery_prompt(&leak, protocol_leak_count as usize, self.cfg.protocol_leak_max as usize);
+                            context::push_user_text(&mut self.history, &nudge);
+                            continue;
+                        }
+                        self.emit(AgentEvent::Error {
+                            message: format!(
+                                "Model emitted unexecuted tool-protocol markup ({}) after {} recovery attempts (executed: false).",
+                                leak.raw_snippet, self.cfg.protocol_leak_max
+                            ),
+                            remediation: Some("No leaked tool call was executed. Retry or switch to a model with reliable tool calling.".into()),
+                            log: None,
+                        });
+                        aborted_or_failed = true;
+                        break;
+                    }
+
+                    // 3. Controlled workflow auto-advance with high-risk hard blocking and bounded blocker recovery.
+                    if !self.touched_workflows.is_empty() && !self.stop.is_stopped() {
+                        let progress = self.host.workflow_progress(&self.touched_workflows);
+                        if progress.has_remaining() {
+                            // Hard-block any actionable step whose tool has high-risk effects or delivery gate.
+                            if let Some(risky) =
+                                progress.actionable_steps.iter().find(|st| is_high_risk_tool(&st.tool, self.host.effects(&st.tool)) || st.is_delivery)
+                            {
+                                let title = format!("Approval required before {}: {}", risky.step_id, risky.title);
+                                let message = format!(
+                                    "Step `{}` in workflow `{}` invokes high-risk or delivery tool `{}` (gate {}). Silent auto-advance is blocked; approve to continue.",
+                                    risky.step_id,
+                                    risky.workflow_id,
+                                    risky.tool,
+                                    risky.gate.as_str()
+                                );
+                                let resp = self.ask_interactive_prompt(
+                                    PromptKind::Approval,
+                                    &title,
+                                    &message,
+                                    vec!["Approve".into(), "Deny".into()],
+                                    Some("Deny".into()),
+                                );
+                                if let Some(ans) = resp
+                                    && ans.approved
+                                {
+                                    self.auto_advancing = false;
+                                    context::push_user_text(
+                                        &mut self.history,
+                                        &format!("User explicitly approved proceeding with step `{}` (`{}`). Continue.", risky.step_id, risky.tool),
+                                    );
+                                    continue;
+                                }
+                                self.emit(AgentEvent::Status {
+                                    text: format!("Paused before high-risk step `{}` ({}): approval not granted.", risky.step_id, risky.tool),
+                                });
+                                break;
+                            }
+
+                            // All remaining items are blocked: allow at most ONE recovery nudge, never spin.
+                            if progress.all_remaining_blocked() {
+                                if blocked_nudge_count < 1 {
+                                    blocked_nudge_count += 1;
+                                    let list: Vec<String> = progress
+                                        .blocked_steps
+                                        .iter()
+                                        .map(|s| {
+                                            let why = s.blocker_reason.as_deref().unwrap_or("blocked");
+                                            format!("- {}:{} {} ({why})", s.workflow_id, s.step_id, s.title)
+                                        })
+                                        .collect();
+                                    self.emit(AgentEvent::Status {
+                                        text: "All remaining workflow steps are blocked; attempting one bounded recovery check…".into(),
+                                    });
+                                    context::push_user_text(
+                                        &mut self.history,
+                                        &format!(
+                                            "All remaining workflow steps are currently blocked:\n{}\nAttempt at most one concrete recovery (for example via setup_capabilities_show or core_workflow_step_recover) or report the exact blockers and stop.",
+                                            list.join("\n")
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                break;
+                            }
+
+                            // Unfinished low-risk steps remain: auto-advance within quota even if
+                            // assistant ended with '?' or '是否继续'.
+                            if !progress.actionable_steps.is_empty() && auto_advance_count < self.cfg.auto_advance_max {
+                                auto_advance_count += 1;
+                                self.auto_advancing = true;
+                                let pending_lines: Vec<String> = progress
+                                    .actionable_steps
+                                    .iter()
+                                    .map(|s| format!("- {}:{} {} (tool: {})", s.workflow_id, s.step_id, s.title, s.tool))
+                                    .collect();
+                                self.emit(AgentEvent::Status {
+                                    text: format!(
+                                        "Continuing {} unfinished low-risk workflow step(s) ({}/{})…",
+                                        progress.actionable_steps.len(),
+                                        auto_advance_count,
+                                        self.cfg.auto_advance_max
+                                    ),
+                                });
+                                context::push_user_text(
+                                    &mut self.history,
+                                    &format!(
+                                        "Unfinished low-risk workflow steps remain:\n{}\nContinue executing these remaining low-risk steps now (auto-advance {}/{}) without asking permission; record outcomes with core_workflow_step_record when finished.",
+                                        pending_lines.join("\n"),
+                                        auto_advance_count,
+                                        self.cfg.auto_advance_max
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
                     break;
                 }
             }
         }
         self.save_transcript();
+        if !aborted_or_failed && !self.stop.is_stopped() {
+            let receipt = self.host.reconcile_delivery_receipt(&self.touched_workflows);
+            self.host.journal("delivery_receipt", serde_json::to_value(&receipt).unwrap_or_else(|_| json!({"summary": receipt.summary})));
+            self.emit(AgentEvent::DeliveryReceipt { receipt });
+        }
         let backend = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
         self.emit(AgentEvent::TurnDone {
             backend,
@@ -657,7 +1290,6 @@ impl AgentLoop {
             cost_is_estimate: false,
         });
     }
-
     /// Pair retained calls left unexecuted by a stop reason before reusing the history.
     fn record_unrun_tools(&mut self, uses: &[(String, String, Value)]) {
         if uses.is_empty() {
@@ -800,12 +1432,13 @@ impl AgentLoop {
         prompt::choose_effort(self.chain.get(self.current).and_then(|s| s.effort))
     }
 
-    /// One model call, falling back along the chain when a backend fails before producing output.
+    /// One model call, retrying safe transient failures (only when no side effects ran) and
+    /// falling back along the chain when a backend fails before producing output.
     fn one_turn(&mut self, msg_usage: &mut Usage, msg_cost: &mut Option<f64>) -> Option<crate::model::TurnResult> {
         // Chain positions already fitted to a window their server reported: each is asked once more.
         let mut refitted = BTreeSet::new();
+        let mut transient_retries = 0u32;
         loop {
-            // Each try is offered its backend's own tool list: a fallback can have another
             // setting, and a window a server names can change what Auto chooses.
             let (system, tools) = self.offer();
             let (system, tools) = (system.as_str(), tools.as_slice());
@@ -878,14 +1511,48 @@ impl AgentLoop {
                             continue;
                         }
                     }
-                    if !produced && self.current + 1 < self.chain.len() {
+                    let classified = TurnFailure::from_api(&e);
+                    // If a fallback backend is configured and no output or side effects occurred yet,
+                    // fail over directly to the next backend in the chain.
+                    if !produced && !self.turn_had_side_effects && self.current + 1 < self.chain.len() {
                         self.current += 1;
+                        transient_retries = 0;
                         self.ask_window();
                         let next = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
                         self.emit(AgentEvent::Status { text: format!("{name} failed ({}). Trying {next}…", e.message) });
                         continue;
                     }
-                    *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(TurnFailure::from_api(&e));
+                    // Retry transient transport/timeout errors inline ONLY when nothing was streamed yet
+                    // and no side-effecting tools have executed in this turn. Rate limits (OverLimit/429)
+                    // are left to the caller's retry_after backoff loop.
+                    let inline_transient = !matches!(e.code, ErrorCode::Cancelled | ErrorCode::OverLimit) && (e.retryable || e.code == ErrorCode::TimedOut);
+                    if !produced && inline_transient {
+                        if self.turn_had_side_effects {
+                            self.host.journal("retry_suppressed", json!({"backend": name, "reason": "side_effects_already_executed", "code": e.code}));
+                            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(classified);
+                            let log = self.cfg.logs.clone().and_then(|dir| write_failure_log(&dir, &name, &e));
+                            self.emit(AgentEvent::Error {
+                                message: format!("{name}: {} (automatic retry suppressed because side-effecting tools already ran in this turn)", e.message),
+                                remediation: e.remediation.or_else(|| Some("Inspect current workspace/device state before retrying manually.".into())),
+                                log,
+                            });
+                            return None;
+                        }
+                        if transient_retries < self.cfg.transient_retry_max {
+                            transient_retries += 1;
+                            self.emit(AgentEvent::Status {
+                                text: format!(
+                                    "{name} hit a transient error ({}); retrying ({}/{})…",
+                                    e.message, transient_retries, self.cfg.transient_retry_max
+                                ),
+                            });
+                            self.host.journal("transient_retry", json!({"backend": name, "attempt": transient_retries, "max": self.cfg.transient_retry_max}));
+                            let delay_ms = classified.retry_after_secs.map(|s| s.min(2) * 100).unwrap_or(5);
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            continue;
+                        }
+                    }
+                    *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(classified);
                     // The agent CLIs write a log of a failed run; an API backend does the same, with
                     // what `logged_error` keeps of the error.
                     let log = self.cfg.logs.clone().and_then(|dir| write_failure_log(&dir, &name, &e));
@@ -897,20 +1564,64 @@ impl AgentLoop {
     }
 
     /// Run every tool call of one assistant message; all results go back in one user message.
-    fn run_tools(&mut self, uses: &[(String, String, Value)]) -> Vec<Block> {
+    fn run_tools(&mut self, uses: &[(String, String, Value)], seen_outcomes: &mut HashSet<String>) -> ToolBatchOutcome {
         let mut out = Vec::with_capacity(uses.len());
-        for (id, name, input) in uses {
+        let mut made_progress = false;
+        let mut had_malformed_tool_name = false;
+        let mut failure_sigs: Vec<String> = Vec::new();
+        let mut any_ok = false;
+        let mut build_command_only = !uses.is_empty();
+
+        for (idx, (id, name, input)) in uses.iter().enumerate() {
+            if name != BUILD_COMMAND_TOOL {
+                build_command_only = false;
+            }
             if self.stop.is_stopped() {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: the user pressed stop.".into(), is_error: true });
+                continue;
+            }
+            if idx > 0 && self.has_pending_steering() {
+                out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: interrupted by new user steering guidance.".into(), is_error: false });
+                made_progress = true;
+                continue;
+            }
+            if let Err(leak) = protocol_leak::validate_tool_call_name(name) {
+                had_malformed_tool_name = true;
+                let diag = protocol_leak::diagnostic_payload(&leak, 1, self.cfg.protocol_leak_max as usize);
+                let content = diag.to_string();
+                self.host.journal("protocol_leak", diag);
+                self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
+                self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id.clone()), text: crate::raw::scrub(&content) });
+                self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok: false, summary: leak.reason.clone(), evidence_id: None });
+                out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: true });
+                failure_sigs.push(format!("malformed:{name}"));
                 continue;
             }
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
             let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
             self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id.clone()), text: crate::raw::scrub(&content) });
-            self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
+            self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary: summary.clone(), evidence_id: evidence_id.clone() });
+
+            for wf_id in receipt::extract_touched_workflow_ids(name, input, &content) {
+                self.touched_workflows.insert(wf_id);
+            }
+
+            if ok {
+                any_ok = true;
+                let sig = format!("ok:{name}:{}:{}", input, craft_anything_evidence::sha256_hex(content.as_bytes()));
+                if evidence_id.is_some() || seen_outcomes.insert(sig) || name == "enable_toolset" {
+                    made_progress = true;
+                }
+            } else {
+                failure_sigs.push(format!("err:{name}:{}:{summary}", input));
+            }
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
         }
-        out
+
+        let uniform_failure_sig =
+            if !any_ok && !failure_sigs.is_empty() && failure_sigs.iter().all(|s| s == &failure_sigs[0]) { Some(failure_sigs[0].clone()) } else { None };
+
+        ToolBatchOutcome { blocks: out, made_progress, uniform_failure_sig, had_malformed_tool_name, build_command_only }
     }
 
     fn run_one(&mut self, call_id: &str, name: &str, input: Value) -> (String, bool, String, Option<String>) {
@@ -943,6 +1654,19 @@ impl AgentLoop {
                     }
                 };
             }
+            READ_TOOL_ARTIFACT_NAME => {
+                let path = input.get("artifact_path").and_then(Value::as_str).unwrap_or_default();
+                let start_line = input.get("start_line").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let limit_lines = input.get("limit_lines").and_then(Value::as_u64).unwrap_or(context::SPILL_DEFAULT_LIMIT_LINES as u64) as usize;
+                return match self.spills.read_page(path, start_line, limit_lines) {
+                    Ok(page) => {
+                        let summary = format!("Read lines {}-{} of {} ({})", page.start_line, page.end_line, page.total_lines, page.artifact_path.display());
+                        let text = serde_json::to_string(&page).unwrap_or(page.content);
+                        (text, true, summary, None)
+                    }
+                    Err(e) => (error_text(&e), false, e.message.clone(), None),
+                };
+            }
             _ => {}
         }
         match self.host.toolset_of(name) {
@@ -957,10 +1681,39 @@ impl AgentLoop {
             }
             Some(_) => {}
         }
+
+        let effects = self.host.effects(name);
         let cancel = self.cancel.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let mut r = self.host.call(name, input.clone(), false, cancel.clone());
+        let mut consent_granted = false;
+
+        // Hard-block high-risk tools during silent auto-advance: require explicit ConsentNeeded first.
+        if self.auto_advancing && is_high_risk_tool(name, effects) {
+            let why = format!("Tool `{name}` is high-risk and cannot execute silently during auto-advance.");
+            match self.ask_consent(call_id, name, &why) {
+                Some(Ok(())) => {
+                    consent_granted = true;
+                    self.auto_advancing = false;
+                }
+                Some(Err(None)) => {
+                    let e = ToolError::new(ErrorCode::ConsentRequired, "The user said no to running this high-risk tool.")
+                        .with_remediation("Do not retry silently; choose a read-only alternative or wait for user approval.");
+                    return (error_text(&e), false, e.message.clone(), None);
+                }
+                Some(Err(Some(reason))) => {
+                    let e = ToolError::new(ErrorCode::ConsentRequired, reason);
+                    return (error_text(&e), false, e.message.clone(), None);
+                }
+                None => {
+                    let e = ToolError::cancelled();
+                    return (error_text(&e), false, e.message.clone(), None);
+                }
+            }
+        }
+
+        let mut r = self.host.call(name, input.clone(), consent_granted, cancel.clone());
         if let Err(e) = &r
             && e.code == ErrorCode::ConsentRequired
+            && !consent_granted
         {
             r = match self.ask_consent(call_id, name, &e.message) {
                 Some(Ok(())) => self.host.call(name, input, true, cancel),
@@ -973,6 +1726,9 @@ impl AgentLoop {
         }
         match r {
             Ok(out) => {
+                if tool_may_have_side_effects(name, effects) {
+                    self.turn_had_side_effects = true;
+                }
                 // A build that ran and failed is still an Ok result: `succeeded` says which.
                 if name == BUILD_COMMAND_TOOL
                     && let ToolOutput::Value(v) = &out
@@ -983,10 +1739,19 @@ impl AgentLoop {
                         None => {}
                     }
                 }
-                let (text, summary, ev) = compact(&out);
+                let (text, summary, ev, spilled) = compact_with_spill(name, &out, &self.spills);
+                if spilled {
+                    self.spills_created = self.spills_created.saturating_add(1);
+                }
                 (text, true, summary, ev)
             }
-            Err(e) => (error_text(&e), false, e.message.clone(), None),
+            Err(e) => {
+                if e.code != ErrorCode::ConsentRequired && e.code != ErrorCode::BadInput && tool_may_have_side_effects(name, effects) {
+                    // A mutating tool that actually ran and errored mid-flight may still have side effects.
+                    self.turn_had_side_effects = true;
+                }
+                (error_text(&e), false, e.message.clone(), None)
+            }
         }
     }
 
@@ -1009,6 +1774,59 @@ impl AgentLoop {
         );
         answer
     }
+
+    /// Emit a structured [`AgentEvent::InteractivePrompt`] and block this worker thread until answered or stopped.
+    fn ask_interactive_prompt(
+        &mut self,
+        kind: PromptKind,
+        title: &str,
+        message: &str,
+        options: Vec<String>,
+        default_option: Option<String>,
+    ) -> Option<PromptResponse> {
+        let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let request_id = format!("prompt_{seq}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(request_id.clone(), tx);
+        self.emit(AgentEvent::InteractivePrompt {
+            request_id: request_id.clone(),
+            kind,
+            title: title.to_string(),
+            message: message.to_string(),
+            options,
+            default_option,
+        });
+        self.host.journal("interactive_prompt", json!({"request_id": request_id, "kind": kind, "title": title, "state": "asked"}));
+        let answer = wait_prompt_response(&rx, &self.stop);
+        self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&request_id);
+        self.host.journal("interactive_prompt", json!({"request_id": request_id, "approved": answer.as_ref().map(|a| a.approved)}));
+        answer
+    }
+}
+
+struct ToolBatchOutcome {
+    blocks: Vec<Block>,
+    made_progress: bool,
+    uniform_failure_sig: Option<String>,
+    had_malformed_tool_name: bool,
+    build_command_only: bool,
+}
+
+fn wait_prompt_response(rx: &Receiver<PromptResponse>, stop: &Stop) -> Option<PromptResponse> {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(a) => return Some(a),
+            Err(RecvTimeoutError::Timeout) if !stop.is_stopped() => {}
+            _ => return None,
+        }
+    }
+}
+
+fn default_spill_root() -> PathBuf {
+    static SPILL_SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SPILL_SESSION_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("craft-anything-spills-{pid}-{seq}"))
 }
 
 fn wait_answer(rx: &Receiver<Answer>, stop: &Stop) -> Option<Answer> {
@@ -1029,6 +1847,8 @@ pub struct ApiConversation {
     stop: Stop,
     cancel: Arc<Mutex<CancelToken>>,
     waiters: Waiters,
+    prompt_waiters: PromptWaiters,
+    steering: SteeringQueue,
     queued: Vec<AgentEvent>,
     resumed: bool,
     failure: Arc<Mutex<Option<TurnFailure>>>,
@@ -1050,10 +1870,13 @@ impl ApiConversation {
         let stop = Stop::default();
         let cancel = Arc::new(Mutex::new(CancelToken::default()));
         let waiters: Waiters = Arc::default();
+        let prompt_waiters: PromptWaiters = Arc::default();
+        let steering: SteeringQueue = Arc::default();
         let failure: Arc<Mutex<Option<TurnFailure>>> = Arc::default();
         // A kept conversation continues where it stopped, in the mode it ran in.
         let history = cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default();
         let resumed = !history.is_empty();
+        let spill_root = cfg.spill_dir.clone().or_else(|| host.spill_dir()).unwrap_or_else(default_spill_root);
         let mut agent = AgentLoop {
             host,
             chain,
@@ -1061,10 +1884,15 @@ impl ApiConversation {
             history,
             system: None,
             system_lean: false,
+            selected_skills: Vec::new(),
+            selected_skill_ids: Vec::new(),
+            last_user_intent: String::new(),
             enabled,
             cfg,
             events: etx.clone(),
             waiters: waiters.clone(),
+            prompt_waiters: prompt_waiters.clone(),
+            steering: steering.clone(),
             stop: stop.clone(),
             cancel: cancel.clone(),
             meter: Meter::default(),
@@ -1072,6 +1900,12 @@ impl ApiConversation {
             last_history_estimate: 0,
             failure: failure.clone(),
             failed_builds: 0,
+            spills: context::SpillStore::new(spill_root),
+            spills_created: 0,
+            touched_workflows: BTreeSet::new(),
+            turn_had_side_effects: false,
+            auto_advancing: false,
+            prompt_seq: AtomicU64::new(0),
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
         };
@@ -1092,7 +1926,7 @@ impl ApiConversation {
                 }
             })
             .map_err(|e| ToolError::internal(format!("couldn't start the AI worker: {e}")))?;
-        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, queued: Vec::new(), resumed, failure })
+        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, prompt_waiters, steering, queued: Vec::new(), resumed, failure })
     }
 
     /// It continues a conversation kept in its transcript file.
@@ -1136,15 +1970,33 @@ impl Conversation for ApiConversation {
     fn answer_consent(&mut self, call_id: &str, allow: bool) {
         if let Some(tx) = self.waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(call_id) {
             let _ = tx.send(if allow { Ok(()) } else { Err(None) });
+        } else if let Some(tx) = self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(call_id) {
+            let _ = tx.send(PromptResponse { approved: allow, selected: None, text: None });
         }
     }
 
     fn refuse_consent(&mut self, call_id: &str, why: &str) {
         if let Some(tx) = self.waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(call_id) {
             let _ = tx.send(Err(Some(why.to_string())));
+        } else if let Some(tx) = self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(call_id) {
+            let _ = tx.send(PromptResponse::deny(why));
         }
     }
 
+    fn answer_prompt(&mut self, request_id: &str, response: PromptResponse) {
+        if let Some(tx) = self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(request_id) {
+            let _ = tx.send(response);
+        } else if let Some(tx) = self.waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(request_id) {
+            let _ = tx.send(if response.approved { Ok(()) } else { Err(response.text) });
+        }
+    }
+
+    fn steer(&mut self, guidance: &str) {
+        let trimmed = guidance.trim();
+        if !trimmed.is_empty() {
+            self.steering.lock().unwrap_or_else(PoisonError::into_inner).push_back(trimmed.to_string());
+        }
+    }
     fn stop(&mut self) {
         self.stop.stop();
         self.cancel.lock().unwrap_or_else(PoisonError::into_inner).cancel();
@@ -1768,10 +2620,15 @@ pub(crate) mod tests {
             history: vec![Msg::user_text("Build it")],
             system: None,
             system_lean: false,
+            selected_skills: Vec::new(),
+            selected_skill_ids: Vec::new(),
+            last_user_intent: String::new(),
             enabled: BTreeSet::from([Toolset::Core]),
             cfg: LoopConfig::default(),
             events,
             waiters: Arc::default(),
+            prompt_waiters: Arc::default(),
+            steering: Arc::default(),
             stop: Stop::default(),
             cancel: Arc::new(Mutex::new(CancelToken::default())),
             meter: Meter::default(),
@@ -1779,6 +2636,12 @@ pub(crate) mod tests {
             last_history_estimate: 0,
             failure: Arc::default(),
             failed_builds: 0,
+            spills: context::SpillStore::new(std::env::temp_dir().join("craft-anything-test-spills")),
+            spills_created: 0,
+            touched_workflows: BTreeSet::new(),
+            turn_had_side_effects: false,
+            auto_advancing: false,
+            prompt_seq: AtomicU64::new(0),
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
         };
@@ -1827,10 +2690,15 @@ pub(crate) mod tests {
             history: vec![Msg::user_text("Build it")],
             system: None,
             system_lean: false,
+            selected_skills: Vec::new(),
+            selected_skill_ids: Vec::new(),
+            last_user_intent: String::new(),
             enabled: BTreeSet::from([Toolset::Core]),
             cfg: LoopConfig { lean_for_local: true, ..Default::default() },
             events,
             waiters: Arc::default(),
+            prompt_waiters: Arc::default(),
+            steering: Arc::default(),
             stop: Stop::default(),
             cancel: Arc::new(Mutex::new(CancelToken::default())),
             meter: Meter::default(),
@@ -1838,6 +2706,12 @@ pub(crate) mod tests {
             last_history_estimate: 0,
             failure: Arc::default(),
             failed_builds: 0,
+            spills: context::SpillStore::new(std::env::temp_dir().join("craft-anything-test-spills")),
+            spills_created: 0,
+            touched_workflows: BTreeSet::new(),
+            turn_had_side_effects: false,
+            auto_advancing: false,
+            prompt_seq: AtomicU64::new(0),
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
         };

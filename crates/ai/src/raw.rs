@@ -270,6 +270,12 @@ impl RawLog {
             AgentEvent::ConsentNeeded { tool, title, .. } => {
                 self.push(RawKind::Note, Some(tool.clone()), None, &format!("Asked permission: {title}"));
             }
+            AgentEvent::InteractivePrompt { title, message, .. } => {
+                self.push(RawKind::Note, None, None, &format!("Prompt: {title} — {message}"));
+            }
+            AgentEvent::DeliveryReceipt { receipt } => {
+                self.push(RawKind::Note, None, None, &receipt.summary);
+            }
             AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, .. } => {
                 let usage = if *tokens_unknown { "token count unknown".to_string() } else { format!("{input_tokens} tokens in, {output_tokens} out") };
                 self.push(RawKind::Note, None, None, &format!("{backend}: turn done ({usage})"));

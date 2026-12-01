@@ -1,6 +1,7 @@
 //! The system prompt for the built-in agent (and the preamble handed to agent CLIs).
 
 use crate::model::Effort;
+use crate::skills::SkillDoc;
 
 const METHOD: &str = "\
 You are the investigator inside Craft Anything, an app that shows people how a piece of software works and helps them rebuild it. You work through tools that inspect programs, apps, files, websites and devices. Every analysis tool returns evidence with an id (ev_…).
@@ -31,18 +32,86 @@ The user is new to this. Use plain, everyday words. When a technical term is una
 const EXPERIENCED: &str = "\
 The user is experienced. Be terse and precise: addresses, symbol names, evidence ids, no hand-holding.";
 
+const REBUILD_NOTE: &str = "\
+Rebuild mode: preserve user-visible behavior backed by evidence, work cleanly inside the project workspace, and verify builds and checks after edits.";
+
+/// Inputs for composing the system prompt.
+///
+/// Keeps the static methodology, audience, mode, and selected skills in a stable prefix for
+/// prompt caching, and appends dynamic investigation / workflow / evidence summaries at the tail.
+#[derive(Debug, Default)]
+pub struct PromptContext<'a> {
+    pub beginner: bool,
+    pub clean_room: bool,
+    /// False when the model is offered the lean local tool list (no Core memory or skill tool names).
+    pub memory: bool,
+    /// True for rebuild/builder conversations.
+    pub rebuild: bool,
+    pub skills: &'a [SkillDoc],
+    pub investigation: &'a str,
+    pub workflow_summary: Option<&'a str>,
+    pub evidence_summary: Option<&'a str>,
+}
+
+/// Build the system prompt dynamically from selected skills plus current investigation, workflow,
+/// and evidence summaries while keeping the leading prefix stable for prompt caching.
+///
+/// When `ctx.memory` is `false` (lean local builder), neither the Core memory instructions nor
+/// reverse-engineering skills are included, preserving the invariant that unoffered tools are
+/// never mentioned.
+pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
+    let mode = if ctx.clean_room {
+        "Analysis mode: Clean room. Nothing inside a target is looked at (its code, files or page source): only the tools that work from outside run, and the rest are refused. If the question needs a look inside, say so: the person can switch on Deep mode."
+    } else {
+        "Analysis mode: Deep. Use every tool that helps: our own engines read a target's code, files and pages, and Ghidra adds its decompiler when it's installed. Evidence records which engine produced it."
+    };
+    let mut out = String::from(METHOD);
+    if ctx.memory {
+        out.push_str("\n\n");
+        out.push_str(MEMORY);
+    }
+    out.push_str("\n\n");
+    out.push_str(if ctx.beginner { BEGINNER } else { EXPERIENCED });
+    out.push_str("\n\n");
+    out.push_str(mode);
+    if ctx.rebuild {
+        out.push_str("\n\n");
+        out.push_str(REBUILD_NOTE);
+    }
+    if ctx.memory && !ctx.skills.is_empty() {
+        out.push_str("\n\n## Active Skills\n");
+        for skill in ctx.skills {
+            out.push_str("\n### Skill: ");
+            out.push_str(&skill.id);
+            out.push('\n');
+            out.push_str(&skill.body);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n\n## Investigation so far\n");
+    out.push_str(ctx.investigation);
+    out.push('\n');
+    if ctx.memory {
+        if let Some(wf) = ctx.workflow_summary.filter(|s| !s.trim().is_empty()) {
+            out.push_str("\n## Active Workflow Summary\n");
+            out.push_str(wf.trim());
+            out.push('\n');
+        }
+        if let Some(ev) = ctx.evidence_summary.filter(|s| !s.trim().is_empty()) {
+            out.push_str("\n## Evidence Ledger Summary\n");
+            out.push_str(ev.trim());
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Build the system prompt. `investigation` is the JSON of `core_investigation_show` at conversation
 /// start (part of the stable, cached prefix). `memory` is false when the model isn't offered the
 /// memory tools: told to call `core_brief_write` first, a small model asks for it and does nothing
 /// else (#417).
 pub fn system_prompt(beginner: bool, clean_room: bool, investigation: &str, memory: bool) -> String {
-    let mode = if clean_room {
-        "Analysis mode: Clean room. Nothing inside a target is looked at (its code, files or page source): only the tools that work from outside run, and the rest are refused. If the question needs a look inside, say so: the person can switch on Deep mode."
-    } else {
-        "Analysis mode: Deep. Use every tool that helps: our own engines read a target's code, files and pages, and Ghidra adds its decompiler when it's installed. Evidence records which engine produced it."
-    };
-    let memory = if memory { format!("\n\n{MEMORY}") } else { String::new() };
-    format!("{METHOD}{memory}\n\n{}\n\n{mode}\n\n## Investigation so far\n{investigation}\n", if beginner { BEGINNER } else { EXPERIENCED })
+    build_system_prompt(&PromptContext { beginner, clean_room, memory, investigation, ..Default::default() })
 }
 
 /// Preamble for an agent CLI, which brings its own system prompt: we add our method and memory
@@ -83,5 +152,53 @@ mod tests {
         assert!(lean.contains("Cite evidence ids") && lean.contains("Clean room"), "the method stays");
         let cli = cli_preamble(false);
         assert!(cli.contains("core_brief_write") && cli.contains("core_handoff_write"), "agent apps get the memory loop");
+    }
+
+    #[test]
+    fn dynamic_prompt_includes_skills_and_workflow_when_full_and_omits_in_lean_mode() {
+        let skills = crate::skills::builtin_skills();
+        let android: Vec<_> = skills.into_iter().filter(|s| s.id == crate::skills::ID_ANDROID).collect();
+        let full = build_system_prompt(&PromptContext {
+            beginner: false,
+            clean_room: false,
+            memory: true,
+            rebuild: false,
+            skills: &android,
+            investigation: "{\"brief\":\"apk\"}",
+            workflow_summary: Some("wf_1: active (G1)"),
+            evidence_summary: Some("3 evidence records"),
+        });
+        assert!(full.contains("### Skill: android-reverse"));
+        assert!(full.contains("wf_1: active (G1)"));
+        assert!(full.contains("3 evidence records"));
+        // Prefix before "## Investigation so far" is stable when only dynamic tail changes.
+        let full_updated = build_system_prompt(&PromptContext {
+            beginner: false,
+            clean_room: false,
+            memory: true,
+            rebuild: false,
+            skills: &android,
+            investigation: "{\"brief\":\"apk v2\"}",
+            workflow_summary: Some("wf_1: active (G2)"),
+            evidence_summary: Some("5 evidence records"),
+        });
+        let prefix_a = full.split("## Investigation so far").next().unwrap_or_default();
+        let prefix_b = full_updated.split("## Investigation so far").next().unwrap_or_default();
+        assert_eq!(prefix_a, prefix_b, "prefix before dynamic investigation/workflow tail stays cache-stable");
+
+        let lean = build_system_prompt(&PromptContext {
+            beginner: false,
+            clean_room: true,
+            memory: false,
+            rebuild: true,
+            skills: &android,
+            investigation: "{}",
+            workflow_summary: Some("wf_1: active"),
+            evidence_summary: Some("1 record"),
+        });
+        assert!(lean.contains("Rebuild mode"));
+        assert!(!lean.contains("android-reverse"));
+        assert!(!lean.contains("core_workflow_create"));
+        assert!(!lean.contains("core_brief_write"));
     }
 }

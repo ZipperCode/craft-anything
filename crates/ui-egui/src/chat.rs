@@ -55,6 +55,24 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
             end_streaming(chat);
             chat.push(ChatItem::Consent { call_id, tool, title, explanation, answer: None });
         }
+        AgentEvent::InteractivePrompt { request_id, kind, title, message, options, .. } => {
+            end_streaming(chat);
+            let explanation = if options.is_empty() { message } else { format!("{message}\nOptions: {}", options.join(", ")) };
+            match kind {
+                craft_anything_ai::PromptKind::Approval => {
+                    chat.push(ChatItem::Consent { call_id: request_id, tool: "interactive_prompt".into(), title, explanation, answer: None });
+                }
+                craft_anything_ai::PromptKind::Choice | craft_anything_ai::PromptKind::Input => {
+                    chat.push(ChatItem::Status(format!("{title}: {explanation}")));
+                }
+            }
+        }
+        AgentEvent::DeliveryReceipt { receipt } => {
+            if receipt.workflow_bound {
+                end_streaming(chat);
+                chat.push(ChatItem::Status(receipt.summary));
+            }
+        }
         AgentEvent::TurnDone { backend, .. } => {
             if matches!(chat.last(), Some(ChatItem::Status(_))) {
                 chat.pop();

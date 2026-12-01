@@ -212,6 +212,14 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
             if quiet {
                 match &ev {
                     AgentEvent::ConsentNeeded { call_id, .. } => conv.answer_consent(call_id, cli.allow_run),
+                    AgentEvent::InteractivePrompt { request_id, .. } => conv.answer_prompt(
+                        request_id,
+                        if cli.allow_run {
+                            craft_anything_ai::PromptResponse::approve()
+                        } else {
+                            craft_anything_ai::PromptResponse::deny("declined in non-interactive CLI")
+                        },
+                    ),
                     AgentEvent::Error { .. } => code = 1,
                     AgentEvent::TurnDone { .. } => done = true,
                     _ => {}
@@ -237,6 +245,27 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
                         );
                     }
                     conv.answer_consent(call_id, cli.allow_run);
+                }
+                AgentEvent::InteractivePrompt { request_id, title, message, .. } => {
+                    if !jsonl {
+                        eprintln!(
+                            "! {title}: {message} ({})",
+                            if cli.allow_run { "approved by --allow-run" } else { "declined; re-run with --allow-run to approve" }
+                        );
+                    }
+                    conv.answer_prompt(
+                        request_id,
+                        if cli.allow_run {
+                            craft_anything_ai::PromptResponse::approve()
+                        } else {
+                            craft_anything_ai::PromptResponse::deny("declined in non-interactive CLI")
+                        },
+                    );
+                }
+                AgentEvent::DeliveryReceipt { receipt } if !jsonl => {
+                    if receipt.workflow_bound {
+                        eprintln!("· {}", receipt.summary);
+                    }
                 }
                 AgentEvent::Error { message, remediation, log } => {
                     code = 1;

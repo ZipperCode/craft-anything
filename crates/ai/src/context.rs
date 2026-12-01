@@ -6,9 +6,12 @@
 //! keeps its result, and the most recent messages are never touched.
 
 use crate::model::{Block, Msg, Speaker};
-use craft_anything_evidence::ToolError;
+use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::sync::Mutex;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Messages at the end that trimming leaves alone (the current step and a few before it).
 pub const KEEP_RECENT: usize = 12;
@@ -169,6 +172,180 @@ pub fn load(path: &Path, deep: bool) -> Option<Vec<Msg>> {
     Some(h)
 }
 
+/// Default number of lines returned per paginated artifact spill read.
+pub const SPILL_DEFAULT_LIMIT_LINES: usize = 80;
+/// Maximum number of lines returned per paginated artifact spill read.
+pub const SPILL_MAX_LIMIT_LINES: usize = 200;
+/// Maximum byte budget returned per paginated artifact spill read.
+pub const SPILL_MAX_PAGE_BYTES: usize = 12 * 1024;
+/// Preview byte budget kept inline in the tool result envelope when output spills to disk.
+pub const SPILL_PREVIEW_BYTES: usize = 3 * 1024;
+
+/// Metadata returned when an oversized tool output is spilled to disk instead of silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactSpill {
+    pub artifact_id: String,
+    pub artifact_path: PathBuf,
+    pub tool: String,
+    pub total_bytes: usize,
+    pub total_lines: usize,
+    pub preview_bytes: usize,
+    pub preview: String,
+}
+
+/// One paginated slice read back from a spilled tool output artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpillPage {
+    pub artifact_path: PathBuf,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub total_bytes: usize,
+    pub truncated_page: bool,
+    pub has_more: bool,
+    pub content: String,
+}
+
+/// Session-scoped store for oversized tool outputs spilled to a temporary/session artifact folder.
+///
+/// Readbacks are strictly scoped to artifacts recorded inside `root` (rejecting path traversal
+/// and arbitrary files outside the spill directory).
+pub struct SpillStore {
+    root: PathBuf,
+    seq: AtomicU64,
+    files: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl SpillStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root, seq: AtomicU64::new(0), files: Mutex::new(BTreeSet::new()) }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Persist the full raw tool output to disk and return a truncated preview + stats handle.
+    pub fn spill(&self, tool: &str, content: &str) -> Result<ArtifactSpill, ToolError> {
+        std::fs::create_dir_all(&self.root).map_err(|e| ToolError::internal(format!("couldn't create spill directory {}: {e}", self.root.display())))?;
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let safe_tool = sanitize_tool_filename(tool);
+        let artifact_id = format!("{seq:04}-{safe_tool}");
+        let path = self.root.join(format!("{artifact_id}.log"));
+        craft_anything_engine::project::write_atomic(&path, content.as_bytes())?;
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(canonical);
+
+        let total_bytes = content.len();
+        let total_lines = count_lines(content);
+        let preview = utf8_prefix(content, SPILL_PREVIEW_BYTES).to_string();
+        let preview_bytes = preview.len();
+
+        Ok(ArtifactSpill { artifact_id, artifact_path: path, tool: tool.to_string(), total_bytes, total_lines, preview_bytes, preview })
+    }
+
+    /// Restricted read-only paginated readback of a previously spilled artifact.
+    /// `start_line` is 1-based; `limit_lines` is clamped to `1..=SPILL_MAX_LIMIT_LINES`.
+    pub fn read_page(&self, artifact_path: &str, start_line: usize, limit_lines: usize) -> Result<SpillPage, ToolError> {
+        let requested = artifact_path.trim();
+        if requested.is_empty() {
+            return Err(ToolError::invalid("artifact_path must not be empty"));
+        }
+        let candidate = {
+            let p = PathBuf::from(requested);
+            if p.is_absolute() { p } else { self.root.join(p) }
+        };
+        let canonical =
+            std::fs::canonicalize(&candidate).map_err(|_| ToolError::new(ErrorCode::NotFound, format!("spilled artifact not found: {requested}")))?;
+        let canonical_root =
+            std::fs::canonicalize(&self.root).map_err(|_| ToolError::new(ErrorCode::NotFound, "no spilled artifacts exist in this session"))?;
+        let registered = self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&canonical);
+        if !registered || !canonical.starts_with(&canonical_root) {
+            return Err(ToolError::new(
+                ErrorCode::NoPermission,
+                format!("read_tool_artifact only reads outputs spilled during this session (rejected {requested})"),
+            ));
+        }
+
+        let raw = std::fs::read_to_string(&canonical).map_err(|e| ToolError::internal(format!("couldn't read spilled artifact: {e}")))?;
+        let total_bytes = raw.len();
+        let lines: Vec<&str> = raw.lines().collect();
+        let total_lines = lines.len();
+        let start = start_line.max(1);
+        let limit = if limit_lines == 0 { SPILL_DEFAULT_LIMIT_LINES } else { limit_lines.min(SPILL_MAX_LIMIT_LINES) };
+
+        if total_lines == 0 || start > total_lines {
+            return Ok(SpillPage {
+                artifact_path: candidate,
+                start_line: start,
+                end_line: start.saturating_sub(1),
+                total_lines,
+                total_bytes,
+                truncated_page: false,
+                has_more: false,
+                content: String::new(),
+            });
+        }
+
+        let mut content = String::new();
+        let mut last_line = start - 1;
+        let mut truncated_page = false;
+        for (offset, line) in lines[start - 1..].iter().take(limit).enumerate() {
+            let line_no = start + offset;
+            let addition_len = line.len() + usize::from(!content.is_empty());
+            if !content.is_empty() && content.len() + addition_len > SPILL_MAX_PAGE_BYTES {
+                truncated_page = true;
+                break;
+            }
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            if line.len() > SPILL_MAX_PAGE_BYTES {
+                content.push_str(utf8_prefix(line, SPILL_MAX_PAGE_BYTES));
+                truncated_page = true;
+                last_line = line_no;
+                break;
+            }
+            content.push_str(line);
+            last_line = line_no;
+        }
+
+        let has_more = last_line < total_lines;
+        Ok(SpillPage { artifact_path: candidate, start_line: start, end_line: last_line, total_lines, total_bytes, truncated_page, has_more, content })
+    }
+}
+
+fn sanitize_tool_filename(tool: &str) -> String {
+    let mut out = String::new();
+    for ch in tool.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() { "tool".into() } else { trimmed.into() }
+}
+
+fn count_lines(s: &str) -> usize {
+    if s.is_empty() { 0 } else { s.lines().count() }
+}
+
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +485,35 @@ mod tests {
         let back = load(&p, true).unwrap();
         assert!(matches!(&back[0].blocks[1], Block::Image { name, data, .. } if name == "now.png" && data.is_empty()));
         assert_eq!(estimate_tokens(&back), (("Like this".len() + Block::image_note("now.png").len()) / 4) as u64);
+    }
+
+    #[test]
+    fn spill_store_persists_full_output_and_paginates_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SpillStore::new(dir.path().join("spills"));
+        let raw: String = (1..=150).map(|i| format!("line-{i:03}: payload-data-for-line-{i}\n")).collect();
+        let spilled = store.spill("native_strings_list", &raw).unwrap();
+        assert_eq!(spilled.total_bytes, raw.len());
+        assert_eq!(spilled.total_lines, 150);
+        assert!(spilled.artifact_path.is_file());
+        assert_eq!(std::fs::read_to_string(&spilled.artifact_path).unwrap(), raw);
+
+        let p1 = store.read_page(&spilled.artifact_path.display().to_string(), 1, 20).unwrap();
+        assert_eq!(p1.start_line, 1);
+        assert_eq!(p1.end_line, 20);
+        assert!(p1.has_more);
+        assert!(p1.content.contains("line-001:"));
+        assert!(p1.content.contains("line-020:"));
+
+        let p2 = store.read_page(&spilled.artifact_path.display().to_string(), 141, 20).unwrap();
+        assert_eq!(p2.start_line, 141);
+        assert_eq!(p2.end_line, 150);
+        assert!(!p2.has_more);
+        assert!(p2.content.contains("line-150:"));
+
+        // Reject files outside the spill directory.
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        assert!(store.read_page(&outside.display().to_string(), 1, 10).is_err());
     }
 }
