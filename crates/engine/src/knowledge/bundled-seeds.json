@@ -1,0 +1,327 @@
+[
+  {
+    "id": "kn_rev_seed_pe_tls_anti_debug",
+    "kind": "recovery_pattern",
+    "title": "PE TLS Callback & Anti-Debug Triage",
+    "target_format": "PE",
+    "tool": "native_listing",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Detect and triage Thread Local Storage (TLS) callbacks and early anti-debugging evasion routines executing prior to AddressOfEntryPoint in Windows PE binaries.",
+    "pattern": "Target aborts, crashes, or diverges under debugger execution before reaching AddressOfEntryPoint; .tls section contains non-null AddressOfCallBacks array.",
+    "actionable_guidance": "Examine .tls section data directory in the PE header. Dump AddressOfCallBacks array and inspect callback bodies for IsDebuggerPresent, CheckRemoteDebuggerPresent, and NtQueryInformationProcess (ProcessDebugPort).",
+    "params": {
+      "area": "pe_tls_callbacks"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "anti_debug"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_pe_iat_reconstruction",
+    "kind": "recovery_pattern",
+    "title": "PE Packed Import Address Table (IAT) Reconstruction",
+    "target_format": "PE",
+    "tool": "native_listing",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Locate Original Entry Point (OEP) and reconstruct corrupted or redirected Import Address Table (IAT) thunk arrays in unpacked Windows PE executables.",
+    "pattern": "Import table points to dynamic stub trampolines, thunk array contains unresolved addresses or null entries, or binary exhibits unpacker signatures.",
+    "actionable_guidance": "Capture process memory image once unpacking stub executes the tail transition to OEP. Locate the thunk table in dumped memory and cross-reference redirected stub pointers against loaded system DLL exports.",
+    "params": {
+      "area": "pe_iat_reconstruction"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "unpacking"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_elf_stripped_plt_recovery",
+    "kind": "recovery_pattern",
+    "title": "Stripped ELF Dynamic Symbol & PLT/GOT Relocation Recovery",
+    "target_format": "ELF",
+    "tool": "native_listing",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Reconstruct external library API call targets in stripped Linux ELF binaries by mapping PLT stubs to .rela.plt/.rel.plt relocation entries.",
+    "pattern": "Disassembly shows unreferenced call targets to sub_... or direct offsets in .plt without descriptive symbol names; .symtab is stripped but .dynsym/.dynstr remain.",
+    "actionable_guidance": "Inspect dynamic relocations in .rela.plt and correlate each PLT slot index with its corresponding symbol name in .dynsym. Annotate PLT jump stubs with recovered library API names.",
+    "params": {
+      "area": "elf_plt_got"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "symbols"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_elf_init_array_triage",
+    "kind": "recovery_pattern",
+    "title": "ELF .init_array Constructor Analysis for Early Decryption & Anti-Tamper",
+    "target_format": "ELF",
+    "tool": "native_function_pseudocode",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Identify and decompile early initialization routines executed via .init_array and DT_INIT prior to main() entrypoint in Linux ELF binaries.",
+    "pattern": "Target executes anti-analysis logic, self-decrypts code, or terminates prior to reaching main(); dynamic section contains DT_INIT or DT_INIT_ARRAY.",
+    "actionable_guidance": "Parse .init_array section pointers and inspect each constructor function for string decoders, /proc/self/status TracerPid checks, or ptrace(PTRACE_TRACEME) detection prior to main execution.",
+    "params": {
+      "area": "elf_init_array"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "constructors"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_macho_objc_metadata_triage",
+    "kind": "recovery_pattern",
+    "title": "Mach-O Objective-C / Swift Metadata & Class Hierarchy Recovery",
+    "target_format": "Mach-O",
+    "tool": "apple_objc_list",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Extract classes, protocols, selectors, and method signatures from Objective-C and Swift metadata sections in macOS/iOS Mach-O binaries.",
+    "pattern": "Disassembly displays extensive objc_msgSend calls with obscured selector arguments; binary is an arm64/x86_64 Mach-O or universal (fat) binary.",
+    "actionable_guidance": "Inspect __objc_classlist, __objc_methname, and __objc_methtype sections to reconstruct class definitions and method lists before tracing objc_msgSend call sites.",
+    "params": {
+      "area": "macho_objc_metadata"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "metadata"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_apk_native_jni_routing",
+    "kind": "recovery_pattern",
+    "title": "Android APK JNI Native Method Resolution & Dynamic Registration Triage",
+    "target_format": "APK",
+    "tool": "android_package_inspect",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Locate and map Android native method implementations across lib/<abi>/lib*.so files via standard Java_<pkg> export naming and dynamic JNI_OnLoad RegisterNatives.",
+    "pattern": "Java/Kotlin class declares 'native' method, but exported symbol name is not found in the shared library export table; native registration is dynamic.",
+    "actionable_guidance": "Search decompiled classes for System.loadLibrary calls. Extract lib/<abi>/lib*.so, search exports for Java_* names, and if absent disassemble JNI_OnLoad to trace env->RegisterNatives and inspect JNINativeMethod tables.",
+    "params": {
+      "area": "apk_jni_routing"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "jni"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_apk_manifest_security_audit",
+    "kind": "recovery_pattern",
+    "title": "Android APK Manifest Component Exposure & Deep Link Triage",
+    "target_format": "APK",
+    "tool": "android_manifest_read",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Audit AndroidManifest.xml for exposed IPC entrypoints (activities, services, receivers, providers) and browsable intent-filters.",
+    "pattern": "Target APK communicates across apps or handles custom URL schemes; potential unauthorized component invocation or deep link hijacking.",
+    "actionable_guidance": "Inspect AndroidManifest.xml for components with android:exported='true' or declaring <intent-filter> without signature-level permissions. Trace target Activity handling of getIntent().getData().",
+    "params": {
+      "area": "apk_manifest_audit"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "manifest"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_js_sourcemap_recovery",
+    "kind": "recovery_pattern",
+    "title": "Web Bundle SourceMap Extraction & Original Source Tree Reconstruction",
+    "target_format": "JS",
+    "tool": "js_sourcemap_read",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Discover and extract inline or external SourceMaps (.map) from minified JavaScript bundles to recover original TypeScript/JavaScript source trees.",
+    "pattern": "Minified client-side web application bundle has obfuscated variable and function names; bundle contains //# sourceMappingURL= comment or companion .map file.",
+    "actionable_guidance": "Scan bundle footer for sourceMappingURL directive (relative URL, external URL, or inline base64 data URI) and unpack sourcesContent mappings into the original module hierarchy.",
+    "params": {
+      "area": "js_sourcemap_unpack"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "sourcemap"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_js_api_signature_extraction",
+    "kind": "recovery_pattern",
+    "title": "Obfuscated Web API Request Signature & Token Extraction",
+    "target_format": "JS",
+    "tool": "js_search",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Isolate request signing algorithms, HMAC secret keys, and client token generation routines in minified frontend JavaScript bundles.",
+    "pattern": "API network requests fail with 401/403 or 'invalid signature/token' errors; headers include custom timestamp, nonce, or hash parameters.",
+    "actionable_guidance": "Search minified bundle for HTTP client interceptors (axios.interceptors.request, fetch wrappers, setRequestHeader). Trace parameter serialization order, secret salt/token constants, and hash algorithm (MD5/SHA256/HMAC).",
+    "params": {
+      "area": "js_api_signing"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "api_signing"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_wasm_export_memory_triage",
+    "kind": "recovery_pattern",
+    "title": "WebAssembly (WASM) Export Function & Linear Memory Data Triage",
+    "target_format": "WASM",
+    "tool": "wasm_inspect",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Inspect WebAssembly modules, map exported functions to JavaScript host bindings, and extract linear memory string tables and constants.",
+    "pattern": "Target web application executes core business logic or cryptography inside .wasm binary module; function names are index-based without symbols.",
+    "actionable_guidance": "Inspect WASM import declarations representing host JS APIs, enumerate exported entrypoints called by JS, and analyze linear memory data segments for strings and lookup tables.",
+    "params": {
+      "area": "wasm_exports_memory"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "wasm"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_pcap_tls_sni_alpn_triage",
+    "kind": "recovery_pattern",
+    "title": "PCAP TLS Handshake SNI & ALPN Protocol Stream Classification",
+    "target_format": "PCAP",
+    "tool": "packet_capture_inspect",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Classify encrypted application traffic flows from packet captures using TLS ClientHello Server Name Indication (SNI) and ALPN protocol negotiation.",
+    "pattern": "Encrypted network capture payload without plaintext HTTP headers; need to map server endpoints, protocols (HTTP/2 vs HTTP/1.1), and session boundaries.",
+    "actionable_guidance": "Filter capture for TLS ClientHello packets and extract SNI domain names, cipher suite offerings, and ALPN extension values to reconstruct target infrastructure mapping before deeper traffic analysis.",
+    "params": {
+      "area": "pcap_tls_sni"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "tls_handshake"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_sqlite_wal_forensics",
+    "kind": "recovery_pattern",
+    "title": "SQLite WAL (Write-Ahead Log) Schema & Forensics Triage",
+    "target_format": "SQLite",
+    "tool": "database_schema_show",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Extract table schemas and inspect uncheckpointed transactions from companion SQLite Write-Ahead Log (-wal) and shared memory (-shm) files.",
+    "pattern": "Application database appears empty or lacks recent user actions because active transactions reside in the companion -wal file.",
+    "actionable_guidance": "Inspect sqlite_master / sqlite_schema for table, index, and trigger declarations. Check journal_mode and verify whether a companion -wal file holds pending pages before concluding data is absent.",
+    "params": {
+      "area": "sqlite_wal_forensics"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "database"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "kn_rev_seed_apk_unidbg_jni_emulation",
+    "kind": "recovery_pattern",
+    "title": "Android APK Unidbg ARM Host Emulation & Offline JNI Invocation",
+    "target_format": "APK",
+    "tool": "unidbg",
+    "confidence": "medium",
+    "source": "bundled",
+    "summary": "Emulate Android ARM32/ARM64 shared libraries (.so) and execute JNI native functions on the host JVM without an Android device or emulator.",
+    "pattern": "Target native function performs cryptographic operations, token signing, or device fingerprinting that cannot be resolved statically alone, and no live Android device/emulator is connected.",
+    "actionable_guidance": "Extract lib/<abi>/lib*.so from APK, load into ARM host emulation, resolve JNI symbol (Java_* export or JNI_OnLoad RegisterNatives), stub minimal Android services, and invoke with synthetic test vectors.",
+    "params": {
+      "area": "apk_unidbg_jni"
+    },
+    "metadata": {
+      "source": "bundled",
+      "user_verified": false,
+      "baseline": true,
+      "topic": "emulation"
+    },
+    "status": "active",
+    "usage_count": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+]

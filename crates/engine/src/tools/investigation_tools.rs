@@ -10,6 +10,7 @@ use crate::journal;
 use crate::project::write_atomic;
 use crate::session::Session;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, empty_schema, parse_params, schema_of};
+pub use crate::workflow;
 use craft_anything_evidence::{Confidence, ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
@@ -595,7 +596,11 @@ fn core_hypothesis_update(ctx: &mut Ctx<'_>, p: Value) -> Result<ToolOutput, Too
         h.notes.push(n);
     }
     let snapshot = h.clone();
+    let refuted_supporting = if snapshot.status == HypothesisStatus::Refuted { snapshot.supporting.clone() } else { Vec::new() };
     let inv = save(ctx.session, inv, &guard)?;
+    if !refuted_supporting.is_empty() {
+        let _ = crate::workflow::cascade_all_workflows(ctx.session, &refuted_supporting);
+    }
     Ok(ToolOutput::Value(json!({"hypothesis": snapshot, "revision": inv.revision})))
 }
 

@@ -39,6 +39,26 @@ pub const TOOLS: &[&str] = &[
     "core_journal_read",
     "core_report_save",
     "core_report_write",
+    // Unified workflow state machine (metadata/gates/recovery; lineage reading target bytes is Deep-only).
+    "core_workflow_create",
+    "core_workflow_show",
+    "core_workflow_step_record",
+    "core_workflow_acceptance_waive",
+    "core_workflow_dependency_approve",
+    "core_workflow_refutation_cascade",
+    "core_workflow_step_recover",
+    // Knowledge store (project/user verified patterns & bundled seeds).
+    "core_knowledge_search",
+    "core_knowledge_promote",
+    "core_knowledge_audit",
+    "core_knowledge_manage",
+    // Read-only runtime session inspection (live instrumentation registration/heartbeat/events are Deep-only).
+    "runtime_session_list",
+    "runtime_session_restore_plan",
+    // Protected .cany workspace artifacts.
+    "project_artifact_register",
+    "project_artifact_list",
+    "project_artifact_clean",
     // Generated pictures and models, and the keys that pay for them.
     "assets_image_generate",
     "assets_model_generate",

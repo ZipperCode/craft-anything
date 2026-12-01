@@ -44,6 +44,113 @@ impl Confidence {
     }
 }
 
+/// Evidentiary assurance tier for an observation or verification record.
+/// Higher tiers strictly dominate lower tiers (`rank` 1..=4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssuranceLevel {
+    StaticCandidate,
+    DynamicCallObservation,
+    AlgorithmRecovery,
+    IndependentReproduction,
+}
+
+impl AssuranceLevel {
+    pub const fn rank(self) -> u8 {
+        match self {
+            AssuranceLevel::StaticCandidate => 1,
+            AssuranceLevel::DynamicCallObservation => 2,
+            AssuranceLevel::AlgorithmRecovery => 3,
+            AssuranceLevel::IndependentReproduction => 4,
+        }
+    }
+
+    pub const fn meets(self, min: AssuranceLevel) -> bool {
+        self.rank() >= min.rank()
+    }
+}
+
+/// Observation time window for a dynamic execution binding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionObservationWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+}
+
+/// Runtime execution context binding an observation to a concrete artifact and host/device state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_abi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<ExecutionObservationWindow>,
+}
+
+/// Whether an absence or search claim is bounded to a stated scope or universal across the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimScope {
+    Bounded,
+    Universal,
+}
+
+/// Structured record of a negative search ("we looked for X and did not find it"),
+/// distinguishing bounded scans from exhaustive proof of absence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NegativeSearchScope {
+    pub search_target: String,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_boundary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_count: Option<u64>,
+    pub is_exhaustive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_scope: Option<ClaimScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+/// Quantitative verification progress ratio (`verified_units / total_required_units`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantitativeRatio {
+    pub verified_units: u64,
+    pub total_required_units: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_description: Option<String>,
+}
+
+impl QuantitativeRatio {
+    pub fn validate(&self) -> Result<(), ToolError> {
+        if self.total_required_units == 0 {
+            return Err(ToolError::invalid("quantitative_ratio.total_required_units must be greater than 0"));
+        }
+        if self.verified_units > self.total_required_units {
+            return Err(ToolError::invalid(format!(
+                "quantitative_ratio.verified_units ({}) cannot exceed total_required_units ({})",
+                self.verified_units, self.total_required_units
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn ratio(&self) -> f64 {
+        if self.total_required_units == 0 { 0.0 } else { self.verified_units as f64 / self.total_required_units as f64 }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.total_required_units > 0 && self.verified_units == self.total_required_units
+    }
+}
+
 /// Where the authority for a result comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -230,6 +337,27 @@ pub struct Evidence {
     /// `summary`: excluded from the id so it never changes an existing record's id.
     #[serde(default, skip_serializing_if = "is_false")]
     pub carries_target_content: bool,
+    /// Canonical observation subject identifier used for acceptance-criterion matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_subject: Option<String>,
+    /// Assurance tier established by this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance_level: Option<AssuranceLevel>,
+    /// Concrete execution context binding this observation to an artifact hash and runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_binding: Option<ExecutionBinding>,
+    /// Negative-search boundary preventing non-exhaustive scans from claiming universal absence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_search_scope: Option<NegativeSearchScope>,
+    /// Quantitative ratio of verified units against total required units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantitative_ratio: Option<QuantitativeRatio>,
+    /// Claim scope (bounded vs universal) for negative or coverage-limited assertions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_scope: Option<ClaimScope>,
+    /// Evidence/conclusion IDs explicitly refuted or superseded by this record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalidates_conclusions: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -257,6 +385,57 @@ impl Evidence {
         self.compute_id().is_ok_and(|id| id == self.id)
     }
 
+    /// Artifact SHA-256 bound to this evidence, preferring `execution_binding.artifact_sha256`
+    /// and falling back to `subject.sha256`.
+    pub fn effective_sha256(&self) -> Option<&str> {
+        self.execution_binding
+            .as_ref()
+            .and_then(|b| b.artifact_sha256.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.subject.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    /// Canonical subject string for acceptance matching: explicit `observation_subject`,
+    /// else `result["subject"]`, else `subject.name`, else `subject.sha256`, else non-empty `subject.kind`.
+    pub fn effective_subject(&self) -> Option<&str> {
+        self.observation_subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.result.get("subject").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| self.subject.name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| self.subject.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| (!self.subject.kind.trim().is_empty()).then_some(self.subject.kind.trim()))
+    }
+
+    /// Whether this record satisfies at least `min` assurance level.
+    pub fn meets_assurance(&self, min: AssuranceLevel) -> bool {
+        self.assurance_level.is_some_and(|level| level.meets(min))
+    }
+
+    /// Check internal invariants (hash consistency, ratio bounds, universal negative exhaustiveness).
+    pub fn validate_invariants(&self) -> Result<(), ToolError> {
+        if let Some(ratio) = &self.quantitative_ratio {
+            ratio.validate()?;
+        }
+        if let (Some(subj_hash), Some(exec_hash)) = (
+            self.subject.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            self.execution_binding.as_ref().and_then(|b| b.artifact_sha256.as_deref()).map(str::trim).filter(|s| !s.is_empty()),
+        ) && !subj_hash.eq_ignore_ascii_case(exec_hash)
+        {
+            return Err(ToolError::invalid(format!("Conflicting subject sha256 ({subj_hash}) and execution_binding.artifact_sha256 ({exec_hash})")));
+        }
+        let effective_scope = self.claim_scope.or_else(|| self.negative_search_scope.as_ref().and_then(|n| n.claim_scope));
+        if effective_scope == Some(ClaimScope::Universal)
+            && let Some(neg) = &self.negative_search_scope
+            && !neg.is_exhaustive
+        {
+            return Err(ToolError::invalid("Universal claim_scope cannot be backed by a non-exhaustive negative_search_scope"));
+        }
+        Ok(())
+    }
+
     /// A compact view for agents and lists: everything except the full result, plus the names
     /// of the result's lists (`lists`, name → length) when it has any, so a caller knows what it
     /// can page without reading the result.
@@ -274,6 +453,12 @@ impl Evidence {
         let lists = result_lists(&self.result);
         if let (false, Value::Object(m)) = (lists.is_empty(), &mut view) {
             m.insert("lists".into(), serde_json::json!(lists));
+        }
+        if let (Some(level), Value::Object(m)) = (self.assurance_level, &mut view) {
+            m.insert("assurance_level".into(), serde_json::json!(level));
+        }
+        if let (false, Value::Object(m)) = (self.invalidates_conclusions.is_empty(), &mut view) {
+            m.insert("invalidates_conclusions".into(), serde_json::json!(self.invalidates_conclusions));
         }
         view
     }
@@ -407,6 +592,13 @@ impl EvidenceBuilder {
                 locations: Vec::new(),
                 links: Vec::new(),
                 carries_target_content: false,
+                observation_subject: None,
+                assurance_level: None,
+                execution_binding: None,
+                negative_search_scope: None,
+                quantitative_ratio: None,
+                claim_scope: None,
+                invalidates_conclusions: Vec::new(),
             },
         }
     }
@@ -473,7 +665,56 @@ impl EvidenceBuilder {
         self
     }
 
+    pub fn observation_subject(mut self, subject: impl Into<String>) -> Self {
+        let s = subject.into();
+        self.ev.observation_subject = (!s.trim().is_empty()).then_some(s);
+        self
+    }
+
+    pub fn assurance_level(mut self, level: AssuranceLevel) -> Self {
+        self.ev.assurance_level = Some(level);
+        self
+    }
+
+    pub fn execution_binding(mut self, binding: ExecutionBinding) -> Self {
+        self.ev.execution_binding = Some(binding);
+        self
+    }
+
+    pub fn negative_search_scope(mut self, scope: NegativeSearchScope) -> Self {
+        self.ev.negative_search_scope = Some(scope);
+        self
+    }
+
+    pub fn quantitative_ratio(mut self, ratio: QuantitativeRatio) -> Self {
+        self.ev.quantitative_ratio = Some(ratio);
+        self
+    }
+
+    pub fn claim_scope(mut self, scope: ClaimScope) -> Self {
+        self.ev.claim_scope = Some(scope);
+        self
+    }
+
+    pub fn invalidates_conclusion(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        if !id.trim().is_empty() && !self.ev.invalidates_conclusions.contains(&id) {
+            self.ev.invalidates_conclusions.push(id);
+        }
+        self
+    }
+
+    pub fn invalidates_conclusions(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        for id in ids {
+            if !id.trim().is_empty() && !self.ev.invalidates_conclusions.contains(&id) {
+                self.ev.invalidates_conclusions.push(id);
+            }
+        }
+        self
+    }
+
     pub fn build(mut self) -> Result<Evidence, ToolError> {
+        self.ev.validate_invariants()?;
         self.ev.id = self.ev.compute_id()?;
         Ok(self.ev)
     }
@@ -489,6 +730,52 @@ pub enum EvidenceRef {
 /// True for ids of the form `ev_` + 64 lowercase hex digits.
 pub fn is_evidence_id(s: &str) -> bool {
     s.strip_prefix("ev_").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// Resolve all evidence IDs invalidated directly (via [`Evidence::invalidates_conclusions`])
+/// or transitively (via [`Evidence::links`] referencing an already invalidated record).
+///
+/// Returns a map from invalidated evidence ID to the evidence ID that caused the invalidation.
+pub fn resolve_invalidated_ids<'a>(records: impl IntoIterator<Item = &'a Evidence>) -> std::collections::BTreeMap<String, String> {
+    use std::collections::{BTreeMap, VecDeque};
+
+    let all: Vec<&'a Evidence> = records.into_iter().collect();
+    let mut invalidated: BTreeMap<String, String> = BTreeMap::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+
+    // Direct invalidations declared by any record.
+    for rec in &all {
+        for target in &rec.invalidates_conclusions {
+            let target = target.trim();
+            if !target.is_empty() && !invalidated.contains_key(target) {
+                invalidated.insert(target.to_string(), rec.id.clone());
+                queue.push_back(target.to_string());
+            }
+        }
+    }
+
+    // Build reverse dependency index: parent_id -> Vec<dependent_id> from `links`.
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for rec in &all {
+        for link in &rec.links {
+            dependents.entry(link.as_str()).or_default().push(rec.id.as_str());
+        }
+    }
+
+    // BFS transitive propagation: records derived from invalidated evidence become stale.
+    while let Some(bad_id) = queue.pop_front() {
+        let cause = invalidated.get(&bad_id).cloned().unwrap_or_else(|| bad_id.clone());
+        if let Some(children) = dependents.get(bad_id.as_str()) {
+            for child in children {
+                if !invalidated.contains_key(*child) {
+                    invalidated.insert((*child).to_string(), cause.clone());
+                    queue.push_back((*child).to_string());
+                }
+            }
+        }
+    }
+
+    invalidated
 }
 
 #[cfg(test)]
@@ -728,5 +1015,114 @@ mod tests {
         assert_eq!(d.status, CoverageStatus::Complete);
         let e = Coverage::page(0, 0, u64::MAX);
         assert_eq!(e.status, CoverageStatus::Complete);
+    }
+
+    #[test]
+    fn assurance_fields_round_trip_and_preserve_legacy_compatibility() {
+        let baseline = sample();
+        let baseline_json = serde_json::to_string(&baseline).unwrap();
+        // Legacy wire format omits every new optional field.
+        for field in [
+            "assurance_level",
+            "execution_binding",
+            "negative_search_scope",
+            "quantitative_ratio",
+            "claim_scope",
+            "invalidates_conclusions",
+            "observation_subject",
+        ] {
+            assert!(!baseline_json.contains(field), "legacy record should omit {field}");
+        }
+        let legacy_back: Evidence = serde_json::from_str(&baseline_json).unwrap();
+        assert_eq!(legacy_back.id, baseline.id);
+        assert!(legacy_back.verify());
+
+        let hash = "ab".repeat(32);
+        let enriched = EvidenceBuilder::new(
+            "workflow_verify",
+            Subject { kind: "apk".into(), sha256: Some(hash.clone()), name: Some("app.apk".into()) },
+            Environment::builtin(false),
+        )
+        .observation_subject("com.example.auth/sign")
+        .assurance_level(AssuranceLevel::AlgorithmRecovery)
+        .execution_binding(ExecutionBinding {
+            artifact_sha256: Some(hash),
+            device_abi: Some("arm64-v8a".into()),
+            os: Some("android-14".into()),
+            pid: Some(4242),
+            window: Some(ExecutionObservationWindow { started_at: Some("2026-01-01T00:00:00Z".into()), ended_at: Some("2026-01-01T00:01:00Z".into()) }),
+        })
+        .negative_search_scope(NegativeSearchScope {
+            search_target: "classes.dex".into(),
+            query: "CertificatePinner".into(),
+            scope_boundary: Some("dex-strings-only".into()),
+            sample_count: Some(128),
+            is_exhaustive: false,
+            claim_scope: Some(ClaimScope::Bounded),
+            details: None,
+        })
+        .quantitative_ratio(QuantitativeRatio { verified_units: 3, total_required_units: 4, unit_description: Some("endpoints".into()) })
+        .claim_scope(ClaimScope::Bounded)
+        .invalidates_conclusion("ev_0000000000000000000000000000000000000000000000000000000000000001")
+        .build()
+        .unwrap();
+
+        assert!(enriched.verify());
+        assert!(enriched.meets_assurance(AssuranceLevel::DynamicCallObservation));
+        assert!(!enriched.meets_assurance(AssuranceLevel::IndependentReproduction));
+        let wire = serde_json::to_string(&enriched).unwrap();
+        let parsed: Evidence = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed, enriched);
+        assert!(parsed.verify());
+    }
+
+    #[test]
+    fn evidence_invariants_reject_conflicts_and_overclaims() {
+        // Conflicting SHA-256 between subject and execution_binding is rejected.
+        let conflict = EvidenceBuilder::new("probe", Subject { kind: "native".into(), sha256: Some("aa".repeat(32)), name: None }, Environment::builtin(false))
+            .execution_binding(ExecutionBinding { artifact_sha256: Some("bb".repeat(32)), ..Default::default() })
+            .build();
+        assert!(conflict.is_err());
+
+        // Quantitative ratio out of bounds is rejected.
+        let bad_ratio = EvidenceBuilder::new("probe", Subject::default(), Environment::builtin(true))
+            .quantitative_ratio(QuantitativeRatio { verified_units: 5, total_required_units: 4, unit_description: None })
+            .build();
+        assert!(bad_ratio.is_err());
+
+        // Universal claim backed by non-exhaustive negative search is rejected.
+        let overclaim = EvidenceBuilder::new("probe", Subject::default(), Environment::builtin(true))
+            .claim_scope(ClaimScope::Universal)
+            .negative_search_scope(NegativeSearchScope {
+                search_target: "apk".into(),
+                query: "root_check".into(),
+                scope_boundary: Some("sample".into()),
+                sample_count: Some(10),
+                is_exhaustive: false,
+                claim_scope: None,
+                details: None,
+            })
+            .build();
+        assert!(overclaim.is_err());
+    }
+
+    #[test]
+    fn resolve_invalidated_ids_propagates_transitively() {
+        let base = EvidenceBuilder::new("step1", Subject::default(), Environment::builtin(true)).result(serde_json::json!({"v": 1})).build().unwrap();
+        let derived = EvidenceBuilder::new("step2", Subject::default(), Environment::builtin(true))
+            .result(serde_json::json!({"v": 2}))
+            .link(base.id.clone())
+            .build()
+            .unwrap();
+        let refuter = EvidenceBuilder::new("step3", Subject::default(), Environment::builtin(false))
+            .result(serde_json::json!({"v": 3}))
+            .invalidates_conclusion(base.id.clone())
+            .build()
+            .unwrap();
+
+        let inv = resolve_invalidated_ids([&base, &derived, &refuter]);
+        assert_eq!(inv.get(&base.id), Some(&refuter.id));
+        assert_eq!(inv.get(&derived.id), Some(&refuter.id));
+        assert!(!inv.contains_key(&refuter.id));
     }
 }

@@ -19,6 +19,10 @@ use crate::session::Session;
 use craft_anything_evidence::{Environment, EvidenceBuilder, ToolError};
 
 pub mod investigation_tools;
+pub mod knowledge_tools;
+pub mod runtime_session_tools;
+pub mod workflow_tools;
+pub mod workspace_artifact_tools;
 // Readable Markdown/HTML investigation reports from findings + evidence.
 pub mod evidence_groups;
 pub mod native_annotate;
@@ -142,6 +146,10 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(web_runtime_tools::specs());
     v.extend(application_tools::specs());
     v.extend(investigation_tools::specs());
+    v.extend(workflow_tools::specs());
+    v.extend(knowledge_tools::specs());
+    v.extend(runtime_session_tools::specs());
+    v.extend(workspace_artifact_tools::specs());
     v.extend(report_tools::specs());
     v.extend(native_listing::specs());
     v.extend(native_function::specs());

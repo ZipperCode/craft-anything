@@ -300,6 +300,7 @@ impl Session {
 
     /// Record evidence in the ledger (and the project store, when a project is open).
     pub fn record(&mut self, ev: Evidence) -> Result<(), ToolError> {
+        let triggers_cascade = !ev.invalidates_conclusions.is_empty();
         if let Some(project) = &self.project {
             project.store_evidence(&ev)?;
         }
@@ -310,6 +311,9 @@ impl Session {
             self.order.push(ev.id.clone());
         }
         self.ledger.insert(ev.id.clone(), ev);
+        if triggers_cascade {
+            let _ = crate::workflow::cascade_all_workflows(self, &[]);
+        }
         Ok(())
     }
 
@@ -362,6 +366,9 @@ impl Session {
         self.targets.clear();
         self.active = None;
         crate::tools::investigation_tools::cache(self, crate::tools::investigation_tools::Investigation::default());
+        crate::workflow::clear_cache(self);
+        crate::knowledge::KnowledgeStore::clear_cache(self);
+        crate::runtime_sessions::RuntimeSessionRegistry::clear_cache(self);
     }
 
     /// Detach the open project when it is a build workspace's `investigation.cany` store,
@@ -424,6 +431,9 @@ impl Session {
             // save_annotations would write their annotations into this project's store.
             self.targets.clear();
             self.active = None;
+            crate::workflow::clear_cache(self);
+            crate::knowledge::KnowledgeStore::clear_cache(self);
+            crate::runtime_sessions::RuntimeSessionRegistry::clear_cache(self);
         } else if first_open {
             for open_target in self.targets.values_mut() {
                 match project.load_annotations(&open_target.target.sha256) {
