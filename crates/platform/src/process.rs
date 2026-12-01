@@ -87,6 +87,7 @@ pub struct Process {
     label: Option<String>,
     remediation: Option<String>,
     hands_off: bool,
+    safety: crate::safety::SafetyPolicy,
 }
 
 impl std::fmt::Debug for Process {
@@ -159,6 +160,7 @@ impl Process {
             label: None,
             remediation: None,
             hands_off: false,
+            safety: crate::safety::SafetyPolicy::default(),
         }
     }
 
@@ -270,6 +272,18 @@ impl Process {
         self
     }
 
+    /// Register an additional protected path that this process invocation must not delete.
+    pub fn protect_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.safety.protected_paths.push(path.into());
+        self
+    }
+
+    /// Replace the command safety policy checked before spawning.
+    pub fn safety_policy(mut self, policy: crate::safety::SafetyPolicy) -> Self {
+        self.safety = policy;
+        self
+    }
+
     fn display(&self) -> String {
         self.label.clone().unwrap_or_else(|| {
             std::path::Path::new(&self.program)
@@ -296,6 +310,11 @@ impl Process {
 
     /// Start the child and supervise it on a background thread.
     pub fn spawn(self) -> Result<RunningProcess, ToolError> {
+        let mut policy = self.safety.clone();
+        if policy.cwd.is_none() {
+            policy.cwd = self.cwd.clone();
+        }
+        crate::safety::check_process_invocation(&self.program, &self.args, &policy).into_result()?;
         let name = self.display();
         let (program, lead) = crate::which::launch_target(&self.program);
         let mut wrap = CommandWrap::with_new(&program, |cmd| {
@@ -2196,5 +2215,20 @@ mod tests {
         let after = count.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(count.load(Ordering::SeqCst), after, "child kept printing after drop");
+    }
+
+    #[test]
+    fn spawn_blocks_global_process_kill_and_cany_recursive_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let cany = dir.path().join("investigation.cany");
+        std::fs::create_dir_all(&cany).unwrap();
+
+        let err_kill = Process::new("pkill").arg("-9").arg("java").spawn().unwrap_err();
+        assert_eq!(err_kill.code, ErrorCode::NoPermission);
+        assert_eq!(err_kill.details.as_ref().and_then(|d| d.get("unexecuted")), Some(&serde_json::json!(true)));
+
+        let err_del = Process::new("sh").cwd(dir.path()).args(["-c", "rm -rf investigation.cany"]).spawn().unwrap_err();
+        assert_eq!(err_del.code, ErrorCode::NoPermission);
+        assert!(cany.is_dir(), "blocked delete must never touch .cany directory");
     }
 }

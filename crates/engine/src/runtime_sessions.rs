@@ -637,6 +637,22 @@ impl RuntimeSessionRegistry {
         Ok(records)
     }
 
+    /// Read-only snapshot of registered runtime sessions, evaluating timeout staleness in memory
+    /// without writing anything to disk.
+    pub fn list_read_only(session: &Session, now_secs_override: Option<u64>) -> Result<Vec<RuntimeSessionRecord>, ToolError> {
+        let (sys_secs, date, time) = journal::now_utc();
+        let now_secs = now_secs_override.unwrap_or(sys_secs);
+        let now_iso = format!("{date}T{time}Z");
+        let mut records = Self::load_all_raw(session)?;
+        for rec in &mut records {
+            if rec.evaluate_stale_at(now_secs) {
+                rec.updated_at = now_iso.clone();
+            }
+        }
+        records.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(records)
+    }
+
     /// Record a heartbeat for a runtime session, reviving `Stale` sessions back to `Active`.
     pub fn heartbeat(
         session: &mut Session,

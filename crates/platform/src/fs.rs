@@ -301,6 +301,192 @@ pub fn clone_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
     reflink_copy::reflink_or_copy(from, to).map(|_| ())
 }
 
+/// Metadata about an exclusively published artifact file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PublishedFile {
+    pub path: std::path::PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+fn sha256_file(path: &Path) -> Result<(u64, String), ToolError> {
+    use sha2::{Digest as _, Sha256};
+    let (mut file, _meta) = open_regular_file(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ToolError::io(path.display(), e)),
+        };
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
+fn ensure_parent_dir(dest: &Path) -> Result<std::path::PathBuf, ToolError> {
+    let dir = match dest.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        Some(_) => std::path::PathBuf::from("."),
+        None => return Err(ToolError::invalid(format!("{} has no parent folder", dest.display()))),
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
+    Ok(dir)
+}
+
+/// Atomically publish `bytes` exclusively to `dest`, failing if `dest` already exists.
+///
+/// Writes and fsyncs a sibling temporary file first, then publishes exclusively via `hard_link`
+/// (falling back to `OpenOptions::create_new` only when the filesystem rejects hard links). Any
+/// failure removes temporary/partial state so no half-written artifact is ever visible.
+pub fn publish_exclusive_bytes(dest: &Path, bytes: &[u8]) -> Result<PublishedFile, ToolError> {
+    use sha2::{Digest as _, Sha256};
+    let dir = ensure_parent_dir(dest)?;
+    let (tmp, mut f) = create_temp(&dir, dest, false, &COUNTER)?;
+    let staged = (|| -> Result<(), ToolError> {
+        f.write_all(bytes).map_err(|e| ToolError::io(tmp.display(), e))?;
+        f.sync_all().map_err(|e| ToolError::io(tmp.display(), e))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    let link_res = std::fs::hard_link(&tmp, dest);
+    let _ = std::fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(ToolError::new(ErrorCode::FileChanged, format!("Refusing to overwrite existing artifact at {}.", dest.display())));
+        }
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) => {
+            // Filesystem without hard-link support: fall back to atomic O_EXCL create_new + rollback.
+            let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(dest) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(ToolError::new(ErrorCode::FileChanged, format!("Refusing to overwrite existing artifact at {}.", dest.display())));
+                }
+                Err(err) => return Err(ToolError::io(dest.display(), err)),
+            };
+            let write_res = out.write_all(bytes).and_then(|()| out.sync_all());
+            drop(out);
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(dest);
+                return Err(ToolError::io(dest.display(), err));
+            }
+        }
+        Err(e) => return Err(ToolError::io(dest.display(), e)),
+    }
+
+    let digest = hex::encode(Sha256::digest(bytes));
+    Ok(PublishedFile { path: dest.to_path_buf(), bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX), sha256: digest })
+}
+
+/// Atomically publish an existing staged regular file to `dest` without overwriting an existing file.
+///
+/// Tries `hard_link(staged_source, dest)` directly first; on cross-device or unsupported link errors,
+/// streams into a sibling temp file, fsyncs it, and links/creates `dest` exclusively. When
+/// `remove_source` is true, removing `staged_source` happens only after `dest` is live; if removing
+/// `staged_source` fails, `dest` is rolled back (removed) and the error is returned.
+pub fn publish_exclusive_file(staged_source: &Path, dest: &Path, remove_source: bool) -> Result<PublishedFile, ToolError> {
+    let (mut src, _) = open_regular_file(staged_source)?;
+    let dir = ensure_parent_dir(dest)?;
+
+    let direct = std::fs::hard_link(staged_source, dest);
+    match direct {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(ToolError::new(ErrorCode::FileChanged, format!("Refusing to overwrite existing artifact at {}.", dest.display())));
+        }
+        Err(_) => {
+            // Cross-device or hard-link fallback: copy into a sibling temp file, fsync, then link/create_new.
+            let (tmp, mut tmp_file) = create_temp(&dir, dest, false, &COUNTER)?;
+            let copy_res = std::io::copy(&mut src, &mut tmp_file).and_then(|_| tmp_file.sync_all());
+            drop(tmp_file);
+            if let Err(err) = copy_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(ToolError::io(tmp.display(), err));
+            }
+            let link_res = std::fs::hard_link(&tmp, dest);
+            let _ = std::fs::remove_file(&tmp);
+            match link_res {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(ToolError::new(ErrorCode::FileChanged, format!("Refusing to overwrite existing artifact at {}.", dest.display())));
+                }
+                Err(err) if matches!(err.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) => {
+                    let (mut fresh_src, _) = open_regular_file(staged_source)?;
+                    let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(dest) {
+                        Ok(f) => f,
+                        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                            return Err(ToolError::new(ErrorCode::FileChanged, format!("Refusing to overwrite existing artifact at {}.", dest.display())));
+                        }
+                        Err(ce) => return Err(ToolError::io(dest.display(), ce)),
+                    };
+                    let write_res = std::io::copy(&mut fresh_src, &mut out).and_then(|_| out.sync_all());
+                    drop(out);
+                    if let Err(we) = write_res {
+                        let _ = std::fs::remove_file(dest);
+                        return Err(ToolError::io(dest.display(), we));
+                    }
+                }
+                Err(err) => return Err(ToolError::io(dest.display(), err)),
+            }
+        }
+    }
+    drop(src);
+
+    let (bytes, sha256) = match sha256_file(dest) {
+        Ok(info) => info,
+        Err(err) => {
+            let _ = std::fs::remove_file(dest);
+            return Err(err);
+        }
+    };
+
+    if remove_source && let Err(e) = std::fs::remove_file(staged_source) {
+        let _ = std::fs::remove_file(dest);
+        return Err(ToolError::io(staged_source.display(), e));
+    }
+
+    Ok(PublishedFile { path: dest.to_path_buf(), bytes, sha256 })
+}
+
+/// Publish a batch of `(staged_source, dest)` artifact files exclusively and all-or-nothing.
+/// If any destination already exists or fails to publish, every destination published earlier in
+/// the batch is removed (rolled back) and staged sources remain intact.
+pub fn publish_exclusive_batch(entries: &[(&Path, &Path)], remove_sources: bool) -> Result<Vec<PublishedFile>, ToolError> {
+    let mut published: Vec<PublishedFile> = Vec::with_capacity(entries.len());
+    for (src, dest) in entries {
+        match publish_exclusive_file(src, dest, false) {
+            Ok(info) => published.push(info),
+            Err(err) => {
+                for done in published.iter().rev() {
+                    let _ = std::fs::remove_file(&done.path);
+                }
+                return Err(err);
+            }
+        }
+    }
+    if remove_sources {
+        for (src, _) in entries {
+            if let Err(e) = std::fs::remove_file(src) {
+                for done in published.iter().rev() {
+                    let _ = std::fs::remove_file(&done.path);
+                }
+                return Err(ToolError::io(src.display(), e));
+            }
+        }
+    }
+    Ok(published)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +688,40 @@ mod tests {
         let err = read_capped_with_hint(&mut failing, Path::new("broken.bin"), 0, 64).unwrap_err();
         assert_eq!(err.code, ErrorCode::FileError);
         assert!(err.message.contains("broken.bin"), "expected file name in error: {}", err.message);
+    }
+
+    #[test]
+    fn publish_exclusive_bytes_and_batch_reject_overwrite_and_roll_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let out1 = dir.path().join("release").join("patched.apk");
+        let info = publish_exclusive_bytes(&out1, b"apk-payload-v1").unwrap();
+        assert_eq!(info.bytes, 14);
+        assert_eq!(info.sha256.len(), 64);
+        assert_eq!(std::fs::read(&out1).unwrap(), b"apk-payload-v1");
+
+        // Publishing again to the same destination must fail without overwriting.
+        let err = publish_exclusive_bytes(&out1, b"overwrite").unwrap_err();
+        assert_eq!(err.code, ErrorCode::FileChanged);
+        assert_eq!(std::fs::read(&out1).unwrap(), b"apk-payload-v1");
+
+        // Batch publish: second entry collides with `out1`, so first entry must be rolled back.
+        let stage_a = dir.path().join("stage_a.dex");
+        let stage_b = dir.path().join("stage_b.apk");
+        std::fs::write(&stage_a, b"dex-bytes").unwrap();
+        std::fs::write(&stage_b, b"apk-bytes").unwrap();
+        let dest_a = dir.path().join("release").join("classes.dex");
+
+        let batch_err = publish_exclusive_batch(&[(&stage_a, &dest_a), (&stage_b, &out1)], true).unwrap_err();
+        assert_eq!(batch_err.code, ErrorCode::FileChanged);
+        assert!(!dest_a.exists(), "first batch output must be rolled back on collision");
+        assert!(stage_a.exists() && stage_b.exists(), "staged sources stay intact on rollback");
+
+        // Clean batch publish succeeds and removes staged sources when requested.
+        let dest_b = dir.path().join("release").join("patched-v2.apk");
+        let done = publish_exclusive_batch(&[(&stage_a, &dest_a), (&stage_b, &dest_b)], true).unwrap();
+        assert_eq!(done.len(), 2);
+        assert_eq!(std::fs::read(&dest_a).unwrap(), b"dex-bytes");
+        assert_eq!(std::fs::read(&dest_b).unwrap(), b"apk-bytes");
+        assert!(!stage_a.exists() && !stage_b.exists());
     }
 }

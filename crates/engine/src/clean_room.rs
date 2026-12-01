@@ -129,6 +129,9 @@ pub const TOOLS: &[&str] = &[
     "setup_apply",
     "setup_doctor",
     "setup_uninstall",
+    "setup_capabilities_show",
+    "setup_install_plan",
+    "setup_install_run",
     // A website as a visitor sees it (in Clean room web_site_capture keeps only that).
     "web_site_open",
     "web_site_capture",

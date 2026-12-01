@@ -7,6 +7,7 @@
 
 pub mod adb;
 pub mod assets;
+pub mod capabilities;
 pub mod cdp;
 pub mod cutter;
 pub mod frida;
@@ -25,7 +26,7 @@ pub mod version;
 #[cfg(feature = "wasm-plugins")]
 pub mod wasm_plugin;
 
-pub use table::{ArchiveFormat, ENGINES, ExternalEngine, Install, PackagePath, Pin};
+pub use table::{AccessKind, ArchiveFormat, ENGINES, ExternalEngine, Install, PackagePath, Pin, PlatformSupport};
 pub use version::version_order;
 
 use std::path::{Path, PathBuf};

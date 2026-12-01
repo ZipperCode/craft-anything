@@ -12,6 +12,8 @@ pub mod display;
 pub mod fs;
 pub mod process;
 pub mod retry;
+pub mod runtime_env;
+pub mod safety;
 pub mod serve;
 pub mod standin_server;
 pub mod sync;
@@ -20,7 +22,7 @@ pub mod which;
 pub mod window;
 
 pub use capture::{Capture, Event, EventKind, Sig, Spec as CaptureSpec};
-pub use fs::{backup_once, write_atomic, write_atomic_private};
+pub use fs::{PublishedFile, backup_once, publish_exclusive_batch, publish_exclusive_bytes, publish_exclusive_file, write_atomic, write_atomic_private};
 pub use process::{Cancel, Ended, Launch, Launched, LineSink, Output, Process, RunningProcess, StdinMode, open_path};
 pub use which::{cli_file_name, self_cli_path, which, which_all};
 

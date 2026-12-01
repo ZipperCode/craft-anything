@@ -2,13 +2,24 @@
 //! installing Ghidra, Godot or a pinned engine, and reading or changing settings. Ids follow
 //! docs/tool-ids.md.
 
+use crate::runtime_sessions::{RuntimeSessionKind, RuntimeSessionRegistry, RuntimeSessionStatus};
 use crate::settings::Settings;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use craft_anything_engines::capabilities::{
+    CapabilityCategory, CapabilityProbeContext, InstallPlanRequest, InstallStepKind, LayerState, RuntimeObservation, build_install_plan, probe_all_tools,
+    probe_capabilities,
+};
 use craft_anything_engines::game::{self, Builder};
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::runtime_env::{
+    ManagedEnv, ManagedEnvUpdate, create_managed_venv, current_process_env, load_managed_env, managed_venv_dir, persist_managed_env, resolve_default_jdk,
+    resolve_python_runtime, resolve_unidbg_jdk8,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -134,6 +145,43 @@ pub fn specs() -> Vec<ToolSpec> {
             requires: Requires::Nothing,
             input_schema: schema_of::<AnalysisStopParams>,
             run: engines_analysis_stop,
+        },
+        ToolSpec {
+            id: "setup_capabilities_show",
+            title: "Show reverse-engineering capabilities",
+            summary: "Read-only probe of scenario capabilities (Android emulation, APK/DEX, Browser, WS, Native debug, JS deobfuscation, Traffic, VMP/symbolic…), five-layer observable readiness (Installed → Configured → TransportConnected → TargetMatched → ExecutedVerified), fallback chains, isolated Python/JDK8 runtime status, and platform constraints. Never downloads or modifies files.",
+            beginner: "Shows which reverse-engineering capabilities and helper tools are ready on this computer.",
+            toolset: Toolset::Setup,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<CapabilitiesShowParams>,
+            run: setup_capabilities_show,
+        },
+        ToolSpec {
+            id: "setup_install_plan",
+            title: "Plan reverse-engineering tool installation",
+            summary: "Read-only batch installation planner for capabilities and external tools. Topologically resolves prerequisites, flags Windows-only or commercial/manual items, surfaces SHA-256 download pins and risk notes, and returns a deterministic plan_digest for approval. Never downloads or modifies files.",
+            beginner: "Previews what would be installed and its risks before making any changes.",
+            toolset: Toolset::Setup,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<InstallPlanParams>,
+            run: setup_install_plan,
+        },
+        ToolSpec {
+            id: "setup_install_run",
+            title: "Run approved tool installation plan",
+            summary: "Executes an explicitly approved setup_install_plan (requires approved=true and user consent): installs SHA-256 pinned/guided engines, optionally creates an isolated managed Python venv, persists Craft Anything's isolated .env (never mutating global PATH or shell rc files), and refreshes capability status. Refuses silent auto-install.",
+            beginner: "Installs the tools you approved into Craft Anything's isolated folder.",
+            toolset: Toolset::Setup,
+            effects: Effects::ACCESSES_NETWORK
+                .union(Effects::WRITES_FILESYSTEM)
+                .union(Effects::LAUNCHES_PROCESS)
+                .union(Effects::MUTATES_SESSION)
+                .union(Effects::EXECUTES_FOREIGN_CODE),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<InstallRunParams>,
+            run: setup_install_run,
         },
     ]
 }
@@ -594,6 +642,450 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string()})))
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityCategoryParam {
+    Android,
+    Binary,
+    Decompiler,
+    Web,
+    Network,
+    MobileRuntime,
+}
+
+impl From<CapabilityCategoryParam> for CapabilityCategory {
+    fn from(value: CapabilityCategoryParam) -> Self {
+        match value {
+            CapabilityCategoryParam::Android => CapabilityCategory::Android,
+            CapabilityCategoryParam::Binary => CapabilityCategory::Binary,
+            CapabilityCategoryParam::Decompiler => CapabilityCategory::Decompiler,
+            CapabilityCategoryParam::Web => CapabilityCategory::Web,
+            CapabilityCategoryParam::Network => CapabilityCategory::Network,
+            CapabilityCategoryParam::MobileRuntime => CapabilityCategory::MobileRuntime,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesShowParams {
+    /// Optional single capability id to inspect (e.g. `android_native_emulation`, `vmp_symbolic_analysis`).
+    #[serde(default)]
+    pub capability: Option<String>,
+    /// Optional category filter (`android`, `binary`, `decompiler`, `web`, `network`, `mobile_runtime`).
+    #[serde(default)]
+    pub category: Option<CapabilityCategoryParam>,
+    /// Whether to include the full per-tool inventory (default: true).
+    #[serde(default)]
+    pub include_tools: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstallPlanParams {
+    /// Capability ids to plan for.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Explicit external engine/tool ids to plan for.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Include creating Craft Anything's isolated default Python venv.
+    #[serde(default)]
+    pub include_managed_python: bool,
+    /// Include persisting isolated `.env` entries even if no download steps are needed.
+    #[serde(default)]
+    pub include_env_persist: bool,
+    /// Plan reinstalls even for items already present.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstallRunParams {
+    /// Capability ids to install.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Explicit external engine/tool ids to install.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Create Craft Anything's isolated default Python venv.
+    #[serde(default)]
+    pub include_managed_python: bool,
+    /// Persist isolated `.env` updates.
+    #[serde(default)]
+    pub include_env_persist: bool,
+    /// Reinstall items even if already detected.
+    #[serde(default)]
+    pub force: bool,
+    /// Explicit user approval flag; must be true or execution is refused without touching disk/network.
+    #[serde(default)]
+    pub approved: bool,
+    /// Optional plan_digest from `setup_install_plan` to guard against stale plans.
+    #[serde(default)]
+    pub expected_plan_digest: Option<String>,
+    /// Optional default `JAVA_HOME` to persist in isolated `.env`.
+    #[serde(default)]
+    pub java_home: Option<String>,
+    /// Optional isolated JDK 8 `UNIDBG_JAVA_HOME` to persist in isolated `.env`.
+    #[serde(default)]
+    pub unidbg_java_home: Option<String>,
+    /// Optional `UNIDBG_HOME` directory or JAR to persist in isolated `.env`.
+    #[serde(default)]
+    pub unidbg_home: Option<String>,
+    /// Optional managed Python venv path (`CRAFT_PYTHON_VENV`) to persist in isolated `.env`.
+    #[serde(default)]
+    pub craft_python_venv: Option<String>,
+    /// Additional tool directories appended to `CRAFT_TOOL_PATHS` in isolated `.env` (never mutates global `PATH`).
+    #[serde(default)]
+    pub extra_tool_paths: Vec<String>,
+}
+
+fn isolated_env_path(session: &crate::Session) -> PathBuf {
+    session.config_dir().join(".env")
+}
+
+fn runtime_observations_for_session(session: &crate::Session) -> BTreeMap<String, RuntimeObservation> {
+    let mut out: BTreeMap<String, RuntimeObservation> = BTreeMap::new();
+    let Ok(records) = RuntimeSessionRegistry::list_read_only(session, None) else {
+        return out;
+    };
+    for rec in records {
+        let caps: &[&str] = match rec.kind {
+            RuntimeSessionKind::Unidbg => &["android_native_emulation"],
+            RuntimeSessionKind::Browser => &["browser_debugger", "websocket_capture"],
+            RuntimeSessionKind::Frida => &["native_debugger", "android_protection_analysis"],
+            RuntimeSessionKind::Dap | RuntimeSessionKind::Ida | RuntimeSessionKind::Ghidra => &["native_debugger"],
+            RuntimeSessionKind::Generic => &[],
+        };
+        let connected = matches!(rec.status, RuntimeSessionStatus::Active | RuntimeSessionStatus::Idle);
+        let target_ok = connected && !rec.target_summary.trim().is_empty();
+        let executed_ok = target_ok && !rec.events.is_empty();
+        let candidate = RuntimeObservation {
+            transport_connected: if connected { LayerState::Verified } else { LayerState::False },
+            target_matched: if target_ok { LayerState::Verified } else { LayerState::False },
+            executed_verified: if executed_ok { LayerState::Verified } else { LayerState::Unknown },
+            session_id: Some(rec.id.clone()),
+            target_label: (!rec.target_summary.trim().is_empty()).then(|| rec.target_summary.clone()),
+            evidence_count: rec.events.len(),
+        };
+        for cap_id in caps {
+            let replace = match out.get(*cap_id) {
+                None => true,
+                Some(prev) => observation_rank(&candidate) > observation_rank(prev),
+            };
+            if replace {
+                out.insert((*cap_id).to_string(), candidate.clone());
+            }
+        }
+    }
+    out
+}
+
+fn observation_rank(obs: &RuntimeObservation) -> u8 {
+    let mut r = 0u8;
+    if obs.transport_connected == LayerState::Verified {
+        r += 1;
+    }
+    if obs.target_matched == LayerState::Verified {
+        r += 2;
+    }
+    if obs.executed_verified == LayerState::Verified {
+        r += 4;
+    }
+    r
+}
+
+struct ProbeInputs {
+    store: PathBuf,
+    env_file: PathBuf,
+    managed_env: ManagedEnv,
+    process_env: BTreeMap<String, String>,
+    observations: BTreeMap<String, RuntimeObservation>,
+}
+
+fn load_probe_inputs(session: &crate::Session) -> Result<ProbeInputs, ToolError> {
+    let store = session.settings.engine_store_dir();
+    let env_file = isolated_env_path(session);
+    let managed_env = load_managed_env(&env_file)?;
+    let process_env = if session.settings.engines.only_configured { BTreeMap::new() } else { current_process_env() };
+    let observations = runtime_observations_for_session(session);
+    Ok(ProbeInputs { store, env_file, managed_env, process_env, observations })
+}
+
+fn setup_capabilities_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: CapabilitiesShowParams = parse_params(params)?;
+    let s = &ctx.session.settings;
+    let ProbeInputs { store, env_file, managed_env, process_env, observations } = load_probe_inputs(ctx.session)?;
+    let workspace_dir = ctx.session.project.as_ref().map(|proj| proj.root.clone());
+
+    let probe_ctx = CapabilityProbeContext {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        store_dir: &store,
+        overrides: &s.engines.tools,
+        managed_env: &managed_env,
+        process_env: &process_env,
+        workspace_dir: workspace_dir.as_deref(),
+        only_configured: s.engines.only_configured,
+        runtime_observations: observations,
+    };
+    let capabilities = probe_capabilities(&probe_ctx, p.capability.as_deref(), p.category.map(Into::into))?;
+    let include_tools = p.include_tools.unwrap_or(true);
+    let tools = if include_tools { Some(probe_all_tools(&probe_ctx)) } else { None };
+
+    let python = resolve_python_runtime(&store, &managed_env, workspace_dir.as_deref(), None, &process_env, s.engines.only_configured);
+    let default_jdk = resolve_default_jdk(&store, &managed_env, s.engines.ghidra.java_home.as_deref(), &process_env, s.engines.only_configured);
+    let unidbg_jdk8 = resolve_unidbg_jdk8(&store, &managed_env, None, &process_env, s.engines.only_configured);
+
+    let ready_count = capabilities.iter().filter(|c| c.availability == craft_anything_engines::capabilities::CapabilityAvailability::Ready).count();
+    let fallback_count =
+        capabilities.iter().filter(|c| c.availability == craft_anything_engines::capabilities::CapabilityAvailability::AvailableWithFallbacks).count();
+
+    Ok(ToolOutput::Value(json!({
+        "read_only": true,
+        "host": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
+        "engine_store": store.display().to_string(),
+        "managed_runtime": {
+            "env_file": env_file.display().to_string(),
+            "env_exists": env_file.is_file(),
+            "managed_env": managed_env,
+            "python": python,
+            "default_jdk": default_jdk,
+            "unidbg_jdk8": unidbg_jdk8.as_ref().ok(),
+            "unidbg_jdk8_error": unidbg_jdk8.as_ref().err().map(|e| e.message.clone()),
+        },
+        "summary": {
+            "total_capabilities": capabilities.len(),
+            "ready": ready_count,
+            "available_with_fallbacks": fallback_count,
+        },
+        "capabilities": capabilities,
+        "tools": tools,
+    })))
+}
+
+fn setup_install_plan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: InstallPlanParams = parse_params(params)?;
+    let s = &ctx.session.settings;
+    let ProbeInputs { store, env_file, managed_env, process_env, observations } = load_probe_inputs(ctx.session)?;
+    let workspace_dir = ctx.session.project.as_ref().map(|proj| proj.root.clone());
+
+    let probe_ctx = CapabilityProbeContext {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        store_dir: &store,
+        overrides: &s.engines.tools,
+        managed_env: &managed_env,
+        process_env: &process_env,
+        workspace_dir: workspace_dir.as_deref(),
+        only_configured: s.engines.only_configured,
+        runtime_observations: observations,
+    };
+    let req = InstallPlanRequest {
+        capabilities: p.capabilities,
+        tools: p.tools,
+        include_managed_python: p.include_managed_python,
+        include_env_persist: p.include_env_persist,
+        force: p.force,
+    };
+    let plan = build_install_plan(&req, &probe_ctx)?;
+
+    Ok(ToolOutput::Value(json!({
+        "read_only": true,
+        "engine_store": store.display().to_string(),
+        "env_file": env_file.display().to_string(),
+        "plan": plan,
+        "next_step": "Review steps, SHA-256 digests, and risk_notes, then call setup_install_run with approved=true and expected_plan_digest.",
+    })))
+}
+
+fn setup_install_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: InstallRunParams = parse_params(params)?;
+    let has_env_fields =
+        p.java_home.is_some() || p.unidbg_java_home.is_some() || p.unidbg_home.is_some() || p.craft_python_venv.is_some() || !p.extra_tool_paths.is_empty();
+    let include_env_persist = p.include_env_persist || has_env_fields;
+
+    let ProbeInputs { store, env_file, managed_env, process_env, observations } = load_probe_inputs(ctx.session)?;
+    let workspace_dir = ctx.session.project.as_ref().map(|proj| proj.root.clone());
+    let only_configured = ctx.session.settings.engines.only_configured;
+
+    let plan = {
+        let probe_ctx = CapabilityProbeContext {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            store_dir: &store,
+            overrides: &ctx.session.settings.engines.tools,
+            managed_env: &managed_env,
+            process_env: &process_env,
+            workspace_dir: workspace_dir.as_deref(),
+            only_configured,
+            runtime_observations: observations,
+        };
+        let req = InstallPlanRequest {
+            capabilities: p.capabilities.clone(),
+            tools: p.tools.clone(),
+            include_managed_python: p.include_managed_python,
+            include_env_persist,
+            force: p.force,
+        };
+        build_install_plan(&req, &probe_ctx)?
+    };
+
+    // Never allow silent auto-download or unapproved environment mutation.
+    if !p.approved {
+        return Err(ToolError::new(
+            ErrorCode::ConsentRequired,
+            "setup_install_run requires explicit approval (approved=true); no downloads or environment changes were executed.",
+        )
+        .with_remediation("Inspect the returned plan and re-run setup_install_run with approved=true and expected_plan_digest.")
+        .with_details(json!({ "plan": plan })));
+    }
+
+    if let Some(expected) = &p.expected_plan_digest
+        && expected != &plan.plan_digest
+    {
+        return Err(ToolError::new(ErrorCode::StaleRevision, format!("Plan digest mismatch: expected {expected}, current plan is {}.", plan.plan_digest))
+            .with_remediation("Re-run setup_install_plan to review the updated steps before approving.")
+            .with_details(json!({ "expected": expected, "actual": plan.plan_digest, "plan": plan })));
+    }
+
+    let c = ctx.cancel.clone();
+    let cancel: craft_anything_platform::process::Cancel = Arc::new(move || c.is_cancelled());
+    let mb = |n: u64| n / (1024 * 1024);
+
+    let mut executed: Vec<Value> = Vec::new();
+    let mut already_installed: Vec<String> = Vec::new();
+    let mut skipped_manual: Vec<Value> = Vec::new();
+    let mut blocked_platform: Vec<Value> = Vec::new();
+    let mut created_venv_path: Option<String> = None;
+    let mut discovered_tool_dirs: Vec<String> = p.extra_tool_paths.clone();
+
+    for step in &plan.steps {
+        match step.kind {
+            InstallStepKind::AlreadyInstalled => {
+                already_installed.push(step.id.clone());
+            }
+            InstallStepKind::PlatformUnsupported => {
+                blocked_platform.push(json!({
+                    "id": step.id,
+                    "name": step.name,
+                    "reason": step.risk_notes,
+                }));
+            }
+            InstallStepKind::ManualRequired => {
+                skipped_manual.push(json!({
+                    "id": step.id,
+                    "name": step.name,
+                    "instructions": step.manual_instructions,
+                    "risk_notes": step.risk_notes,
+                }));
+            }
+            InstallStepKind::PinnedDownload => {
+                let report = |m: &str| ctx.report(None, m.to_string());
+                let installed = craft_anything_engines::install::install(&step.id, &store, step.sha256.as_deref(), Some(cancel.clone()), &report)?;
+                discovered_tool_dirs.push(installed.install_dir.display().to_string());
+                executed.push(json!({
+                    "id": step.id,
+                    "kind": "pinned_download",
+                    "path": installed.install_dir.display().to_string(),
+                    "sha256": installed.sha256,
+                }));
+            }
+            InstallStepKind::GuidedInstall => {
+                if step.id == "ghidra" {
+                    let explicit_java = ctx.session.settings.engines.ghidra.java_home.clone();
+                    let install_dir = ctx.session.settings.engines.ghidra.install_dir.clone();
+                    let progress = |what: &str, got: u64, total: Option<u64>| {
+                        let fraction = total.filter(|t| *t > 0).map(|t| got as f32 / t as f32);
+                        ctx.report(fraction, format!("{what}: {} of {} MB", mb(got), total.map_or("?".into(), |t| mb(t).to_string())));
+                    };
+                    let path = craft_anything_engines::ghidra::get::install(
+                        &store,
+                        install_dir.as_deref(),
+                        explicit_java.as_deref(),
+                        Some(cancel.clone()),
+                        &progress,
+                    )?;
+                    executed.push(json!({
+                        "id": step.id,
+                        "kind": "guided_install",
+                        "path": path.display().to_string(),
+                    }));
+                } else {
+                    skipped_manual.push(json!({
+                        "id": step.id,
+                        "name": step.name,
+                        "instructions": step.manual_instructions.clone().unwrap_or_else(|| "Run guided setup for this engine.".to_string()),
+                    }));
+                }
+            }
+            InstallStepKind::ManagedVenvCreate => {
+                let base_py = resolve_python_runtime(&store, &managed_env, workspace_dir.as_deref(), None, &process_env, false).ok_or_else(|| {
+                    ToolError::new(ErrorCode::EngineMissing, "No base Python 3 interpreter found to create managed venv.")
+                        .with_remediation("Install Python 3 (>= 3.9) and re-run setup_install_run.")
+                })?;
+                let venv_path = managed_venv_dir(&store, "default")?;
+                let rt = create_managed_venv(&venv_path, &base_py.python_bin, Some(cancel.clone()))?;
+                let venv_str = venv_path.display().to_string();
+                created_venv_path = Some(venv_str.clone());
+                executed.push(json!({
+                    "id": step.id,
+                    "kind": "managed_venv_create",
+                    "venv_dir": venv_str,
+                    "python_bin": rt.python_bin.display().to_string(),
+                }));
+            }
+            InstallStepKind::EnvPersist => {
+                let update = ManagedEnvUpdate {
+                    java_home: p.java_home.as_ref().map(|v| Some(v.clone())),
+                    unidbg_java_home: p.unidbg_java_home.as_ref().map(|v| Some(v.clone())),
+                    unidbg_home: p.unidbg_home.as_ref().map(|v| Some(v.clone())),
+                    craft_python_venv: p.craft_python_venv.as_ref().cloned().or_else(|| created_venv_path.clone()).map(Some),
+                    extra_tool_paths: discovered_tool_dirs.clone(),
+                };
+                let persisted = persist_managed_env(&env_file, &update)?;
+                executed.push(json!({
+                    "id": step.id,
+                    "kind": "env_persist",
+                    "env_file": env_file.display().to_string(),
+                    "managed_env": persisted,
+                }));
+            }
+        }
+    }
+
+    // Refresh capabilities read-only after executing approved steps.
+    let ProbeInputs { managed_env: refreshed_env, process_env: refreshed_proc, observations: refreshed_obs, .. } = load_probe_inputs(ctx.session)?;
+    let refreshed_ctx = CapabilityProbeContext {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        store_dir: &store,
+        overrides: &ctx.session.settings.engines.tools,
+        managed_env: &refreshed_env,
+        process_env: &refreshed_proc,
+        workspace_dir: workspace_dir.as_deref(),
+        only_configured,
+        runtime_observations: refreshed_obs,
+    };
+    let refreshed_caps = if p.capabilities.len() == 1 {
+        probe_capabilities(&refreshed_ctx, Some(&p.capabilities[0]), None)?
+    } else {
+        probe_capabilities(&refreshed_ctx, None, None)?
+    };
+
+    Ok(ToolOutput::Value(json!({
+        "plan_digest": plan.plan_digest,
+        "executed": executed,
+        "already_installed": already_installed,
+        "skipped_manual": skipped_manual,
+        "blocked_platform": blocked_platform,
+        "env_file": env_file.display().to_string(),
+        "managed_env": refreshed_env,
+        "capabilities": refreshed_caps,
+    })))
+}
+
 fn settings_show(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolError> {
     let mut settings = serde_json::to_value(&ctx.session.settings).map_err(|e| ToolError::internal(e.to_string()))?;
     // Plugins' environment and headers may hold keys: their names are shown, never their values.
@@ -856,5 +1348,198 @@ mod tests {
         assert_ne!(dir, crate::settings::config_dir(), "never the computer's own folder");
         assert!(e.session().settings.engines.only_configured, "changing a setting keeps the test session from finding this computer's engines");
         assert_eq!(e.session().settings.ghidra_launcher(), None);
+    }
+
+    #[test]
+    fn setup_capabilities_show_is_strictly_read_only_and_reports_platform_limits() {
+        let s = crate::testing::session();
+        let store = s.settings.engine_store_dir();
+        let env_file = s.config_dir().join(".env");
+        let e = Engine::new(s);
+
+        let out = e.call("setup_capabilities_show", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let res = &out["result"];
+        assert_eq!(res["read_only"], true);
+        assert!(!env_file.exists(), "read-only capability probe must not create .env");
+        assert!(!store.exists() || std::fs::read_dir(&store).unwrap().count() == 0, "read-only probe must not download into engine store");
+
+        let caps = res["capabilities"].as_array().unwrap();
+        assert!(caps.len() >= 10, "expected >= 10 capability scenarios, got {}", caps.len());
+
+        // On macOS / Linux, Windows-only vmpdump must honestly report platform_unsupported.
+        if cfg!(not(all(target_os = "windows", target_arch = "x86_64"))) {
+            let tools = res["tools"].as_array().unwrap();
+            let vmpdump = tools.iter().find(|t| t["id"] == "vmpdump").unwrap();
+            assert_eq!(vmpdump["availability"], "platform_unsupported");
+            assert_eq!(vmpdump["platform_supported"], false);
+            assert_eq!(vmpdump["installable_here"], false);
+        }
+    }
+
+    #[test]
+    fn setup_install_plan_and_run_enforce_approval_persist_isolated_env_and_refresh_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let jdk8 = dir.path().join("jdk8");
+        std::fs::create_dir_all(jdk8.join("bin")).unwrap();
+        let java_exe = if cfg!(windows) { "java.exe" } else { "java" };
+        let javac_exe = if cfg!(windows) { "javac.exe" } else { "javac" };
+        std::fs::write(jdk8.join("bin").join(java_exe), b"stub").unwrap();
+        std::fs::write(jdk8.join("bin").join(javac_exe), b"stub").unwrap();
+        std::fs::write(jdk8.join("release"), "JAVA_VERSION=\"1.8.0_422\"\n").unwrap();
+
+        let unidbg_dir = dir.path().join("unidbg-repo");
+        std::fs::create_dir_all(unidbg_dir.join("unidbg-api")).unwrap();
+        std::fs::create_dir_all(unidbg_dir.join("unidbg-android")).unwrap();
+
+        let s = crate::testing::session();
+        let env_file = s.config_dir().join(".env");
+        let e = Engine::new(s);
+
+        // 1. Read-only plan surfaces prerequisites and produces a deterministic digest.
+        let plan_out = e
+            .call(
+                "setup_install_plan",
+                json!({
+                    "capabilities": ["android_native_emulation"],
+                    "include_env_persist": true
+                }),
+                CallOptions::new(Caller::Cli),
+            )
+            .unwrap()
+            .to_json();
+        let digest = plan_out["result"]["plan"]["plan_digest"].as_str().unwrap().to_string();
+        assert_eq!(digest.len(), 64);
+        assert!(!env_file.exists(), "planning must not write .env");
+
+        // 2. Unapproved setup_install_run is refused even with Consent::Granted.
+        let unapproved = e
+            .call(
+                "setup_install_run",
+                json!({
+                    "capabilities": ["android_native_emulation"],
+                    "include_env_persist": true,
+                    "approved": false
+                }),
+                CallOptions::new(Caller::Cli).with_consent(crate::Consent::Granted),
+            )
+            .unwrap_err();
+        assert_eq!(unapproved.code, ErrorCode::ConsentRequired);
+        assert!(!env_file.exists(), "refused run must not write .env");
+
+        // 3. Stale plan digest is refused.
+        let stale = e
+            .call(
+                "setup_install_run",
+                json!({
+                    "capabilities": ["android_native_emulation"],
+                    "include_env_persist": true,
+                    "approved": true,
+                    "expected_plan_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+                }),
+                CallOptions::new(Caller::Cli).with_consent(crate::Consent::Granted),
+            )
+            .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::StaleRevision);
+
+        // 4. Approved run persists isolated .env and refreshes android_native_emulation to Configured/Ready.
+        let run_out = e
+            .call(
+                "setup_install_run",
+                json!({
+                    "capabilities": ["android_native_emulation"],
+                    "include_env_persist": true,
+                    "approved": true,
+                    "expected_plan_digest": digest,
+                    "unidbg_java_home": jdk8.display().to_string(),
+                    "unidbg_home": unidbg_dir.display().to_string()
+                }),
+                CallOptions::new(Caller::Cli).with_consent(crate::Consent::Granted),
+            )
+            .unwrap()
+            .to_json();
+        assert!(env_file.is_file(), "approved run persisted isolated .env");
+        let raw_env = std::fs::read_to_string(&env_file).unwrap();
+        assert!(raw_env.contains("UNIDBG_JAVA_HOME="));
+        assert!(!raw_env.contains("PATH="), "never mutates global PATH");
+        let cap = &run_out["result"]["capabilities"][0];
+        assert_eq!(cap["id"], "android_native_emulation");
+        assert_eq!(cap["stage"], "configured");
+        assert_eq!(cap["availability"], "ready");
+    }
+
+    #[test]
+    fn setup_capabilities_show_reflects_live_runtime_session_five_layer_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let jdk8 = dir.path().join("jdk8");
+        std::fs::create_dir_all(jdk8.join("bin")).unwrap();
+        std::fs::write(jdk8.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), b"stub").unwrap();
+        std::fs::write(jdk8.join("bin").join(if cfg!(windows) { "javac.exe" } else { "javac" }), b"stub").unwrap();
+        std::fs::write(jdk8.join("release"), "JAVA_VERSION=\"1.8.0_422\"\n").unwrap();
+
+        let unidbg_dir = dir.path().join("unidbg");
+        std::fs::create_dir_all(unidbg_dir.join("unidbg-api")).unwrap();
+        std::fs::create_dir_all(unidbg_dir.join("unidbg-android")).unwrap();
+
+        let mut s = crate::testing::session();
+        let env_file = s.config_dir().join(".env");
+        persist_managed_env(
+            &env_file,
+            &ManagedEnvUpdate {
+                unidbg_java_home: Some(Some(jdk8.display().to_string())),
+                unidbg_home: Some(Some(unidbg_dir.display().to_string())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Register a live Unidbg runtime session and append one verified dynamic event.
+        let rec = RuntimeSessionRegistry::register(
+            &mut s,
+            crate::runtime_sessions::RegisterRuntimeSessionInput {
+                id: Some("unidbg_live_1".to_string()),
+                name: Some("libnative".to_string()),
+                kind: RuntimeSessionKind::Unidbg,
+                target_summary: "libnative.so!sign".to_string(),
+                target_details: json!({"arch": "arm64"}),
+                connection: json!({"transport": "jni"}),
+                recovery_hints: None,
+                stale_timeout_sec: Some(300),
+                workflow_id: None,
+                step_id: None,
+                metadata: None,
+                max_event_capacity: None,
+            },
+            None,
+        )
+        .unwrap();
+        RuntimeSessionRegistry::push_events(
+            &mut s,
+            &rec.id,
+            vec![crate::runtime_sessions::DynamicEventInput {
+                source: crate::runtime_sessions::DynamicEventSource::Unidbg,
+                kind: crate::runtime_sessions::DynamicEventKind::Trace,
+                channel: Some("jni".to_string()),
+                target: Some("sign".to_string()),
+                payload: Some(json!({"ok": true})),
+                raw: Some("JNI sign() returned deterministic token".to_string()),
+                metadata: None,
+            }],
+            None,
+        )
+        .unwrap();
+
+        let e = Engine::new(s);
+        let out = e
+            .call("setup_capabilities_show", json!({"capability": "android_native_emulation", "include_tools": false}), CallOptions::new(Caller::Cli))
+            .unwrap()
+            .to_json();
+        let cap = &out["result"]["capabilities"][0];
+        assert_eq!(cap["stage"], "executed_verified");
+        assert_eq!(cap["layers"]["installed"], true);
+        assert_eq!(cap["layers"]["configured"], true);
+        assert_eq!(cap["layers"]["transport_connected"], "verified");
+        assert_eq!(cap["layers"]["target_matched"], "verified");
+        assert_eq!(cap["layers"]["executed_verified"], "verified");
+        assert_eq!(cap["runtime_session_id"], "unidbg_live_1");
     }
 }

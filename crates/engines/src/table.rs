@@ -111,6 +111,83 @@ pub struct KnownRoot {
     pub depth: usize,
 }
 
+/// Host operating system / architecture constraints for an external tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformSupport {
+    /// Supported on Linux, macOS, and Windows.
+    Any,
+    /// Supported on macOS and Linux only (no native Windows build).
+    UnixOnly,
+    /// Supported on macOS only.
+    MacOsOnly,
+    /// Strictly Windows x86_64 only (e.g., Win32 debug APIs).
+    WindowsX64Only,
+    /// Prebuilt binary on Windows x86_64; requires manual native build on macOS/Linux.
+    WindowsX64PrebuiltOrManualBuild,
+    /// Bridge/client is cross-platform (e.g., remote ZMQ MCP), while local debugger is Windows-only.
+    CrossPlatformBridgeLocalWindows,
+}
+
+impl PlatformSupport {
+    /// Whether the tool can execute natively on `(os, arch)`.
+    pub const fn is_supported_on(self, os: &str, arch: &str) -> bool {
+        match self {
+            Self::Any | Self::WindowsX64PrebuiltOrManualBuild | Self::CrossPlatformBridgeLocalWindows => true,
+            Self::UnixOnly => !const_str_eq(os, "windows"),
+            Self::MacOsOnly => const_str_eq(os, "macos"),
+            Self::WindowsX64Only => const_str_eq(os, "windows") && const_str_eq(arch, "x86_64"),
+        }
+    }
+
+    /// Whether the tool can execute on the current build host.
+    pub fn host_supported(self) -> bool {
+        self.is_supported_on(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// Human-readable reason when unsupported on `(os, arch)`.
+    pub const fn unavailable_reason(self, os: &str, arch: &str) -> Option<&'static str> {
+        if self.is_supported_on(os, arch) {
+            return None;
+        }
+        match self {
+            Self::WindowsX64Only => Some("Requires Windows x86_64 (uses Win32 APIs; unavailable on macOS/Linux/ARM64)."),
+            Self::UnixOnly => Some("Requires macOS or Linux (no native Windows build)."),
+            Self::MacOsOnly => Some("Requires macOS."),
+            Self::Any | Self::WindowsX64PrebuiltOrManualBuild | Self::CrossPlatformBridgeLocalWindows => None,
+        }
+    }
+}
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Licensing or manual acquisition prerequisite for an external tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessKind {
+    /// Open-source or freely redistributable CLI/runtime.
+    OpenSource,
+    /// Commercial license / vendor-manual install required (never auto-downloaded).
+    CommercialManual,
+    /// Requires local native/source compilation (CMake/Gradle/Maven/C++20).
+    ManualBuildRequired,
+    /// Companion APK / agent deployed onto a target Android device via adb.
+    DeviceApk,
+}
+
 /// One optional external engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExternalEngine {
@@ -134,6 +211,16 @@ pub struct ExternalEngine {
     /// Whether Settings → Engines has a path override for it (`ToolPaths`). Ghidra has its own folder setting.
     pub path_setting: bool,
     pub install: Install,
+    /// OS / architecture restrictions.
+    pub platform: PlatformSupport,
+    /// Licensing or manual build prerequisite classification.
+    pub access: AccessKind,
+    /// Prerequisite engine ids (e.g. `jdk8`, `java`, `python`, `frida`, `adb`).
+    pub prerequisites: &'static [&'static str],
+    /// Environment variables consulted during read-only discovery (e.g. `IDADIR`, `UNIDBG_HOME`).
+    pub env_vars: &'static [&'static str],
+    /// Platform restrictions, commercial licensing, or manual setup notes.
+    pub notes: &'static str,
 }
 
 impl ExternalEngine {
@@ -441,6 +528,8 @@ const JAVA_PINS: &[Pin] = &[
 
 const GHIDRA_SETUP: &str = "Set up Ghidra from Settings → Engines (Deep mode); it brings its own Java.";
 
+const NO_STRS: &[&str] = &[];
+
 const fn manual(
     id: &'static str,
     name: &'static str,
@@ -459,6 +548,44 @@ const fn manual(
         known_roots: NO_ROOTS,
         path_setting: true,
         install: Install::Manual,
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: NO_STRS,
+        notes: "",
+    }
+}
+
+struct CatalogSpec {
+    id: &'static str,
+    name: &'static str,
+    needed_for: &'static str,
+    exes: &'static [&'static str],
+    exes_windows: &'static [&'static str],
+    platform: PlatformSupport,
+    access: AccessKind,
+    prerequisites: &'static [&'static str],
+    env_vars: &'static [&'static str],
+    notes: &'static str,
+}
+
+const fn catalog_tool(spec: CatalogSpec) -> ExternalEngine {
+    ExternalEngine {
+        id: spec.id,
+        name: spec.name,
+        needed_for: spec.needed_for,
+        exes: spec.exes,
+        exes_windows: spec.exes_windows,
+        known_paths: NO_PATHS,
+        package_paths: NO_PKG_PATHS,
+        known_roots: NO_ROOTS,
+        path_setting: false,
+        install: Install::Manual,
+        platform: spec.platform,
+        access: spec.access,
+        prerequisites: spec.prerequisites,
+        env_vars: spec.env_vars,
+        notes: spec.notes,
     }
 }
 
@@ -476,6 +603,11 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_roots: GHIDRA_ROOTS,
         path_setting: false,
         install: Install::Guided { pins: GHIDRA_PINS, how: GHIDRA_SETUP, folder: crate::ghidra::get::ID },
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["java"],
+        env_vars: &["GHIDRA_INSTALL_DIR", "GHIDRA_HOME"],
+        notes: "Guided setup installs Ghidra 12.2 with its own Temurin JDK 25.",
     },
     ExternalEngine {
         id: "adb",
@@ -488,6 +620,11 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_roots: NO_ROOTS,
         path_setting: true,
         install: Install::Pinned(ADB_PINS),
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["ANDROID_HOME", "ANDROID_SDK_ROOT"],
+        notes: "Pinned SHA-256 download from Google Android platform-tools.",
     },
     ExternalEngine {
         id: "jadx",
@@ -500,6 +637,11 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_roots: NO_ROOTS,
         path_setting: true,
         install: Install::Pinned(JADX_PINS),
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["java"],
+        env_vars: &["JADX_HOME"],
+        notes: "Pinned SHA-256 download; requires Java runtime.",
     },
     ExternalEngine {
         id: "apktool",
@@ -512,6 +654,11 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_roots: NO_ROOTS,
         path_setting: true,
         install: Install::Pinned(APKTOOL_PINS),
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["java"],
+        env_vars: &["APKTOOL_HOME"],
+        notes: "Pinned SHA-256 JAR download; requires Java runtime.",
     },
     ExternalEngine {
         id: "chromium",
@@ -537,13 +684,22 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_roots: NO_ROOTS,
         path_setting: true,
         install: Install::Manual,
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: NO_STRS,
+        notes: "Install Chrome, Chromium, Edge, or Brave locally.",
     },
     manual("frida", "Frida", "Tracing apps while they run", &["frida"], &["frida.exe"]),
     manual("gdb", "GDB", "Debugging native programs", &["gdb"], &["gdb.exe"]),
     manual("lldb", "LLDB", "Debugging Apple apps", &["lldb"], &["lldb.exe"]),
     manual("mitmdump", "mitmproxy (mitmdump)", "Recording an app's network traffic", &["mitmdump"], &["mitmdump.exe"]),
     manual("binwalk", "Binwalk", "Firmware carving (a second opinion)", &["binwalk"], &["binwalk.exe"]),
-    manual("unblob", "Unblob", "Firmware unpacking (a second opinion)", &["unblob"], &[]),
+    ExternalEngine {
+        platform: PlatformSupport::UnixOnly,
+        notes: "No native Windows build; use macOS or Linux.",
+        ..manual("unblob", "Unblob", "Firmware unpacking (a second opinion)", &["unblob"], &[])
+    },
     manual("ilspy", "ILSpy command line (ilspycmd)", ".NET decompiling (a second opinion)", &["ilspycmd"], &["ilspycmd.exe"]),
     ExternalEngine {
         id: "java",
@@ -556,6 +712,11 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_roots: NO_ROOTS,
         path_setting: true,
         install: Install::Guided { pins: JAVA_PINS, how: GHIDRA_SETUP, folder: crate::ghidra::get::JAVA_FOLDER },
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["JAVA_HOME"],
+        notes: "Default modern JDK (separate from Unidbg's isolated JDK 8).",
     },
     manual("tshark", "Wireshark (tshark)", "Reading packet captures (a second opinion)", &["tshark"], &["tshark.exe"]),
     manual("objdump", "objdump (GNU binutils or LLVM)", "Disassembly (a second opinion)", &["objdump", "llvm-objdump"], &["objdump.exe", "llvm-objdump.exe"]),
@@ -570,6 +731,11 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_roots: NO_ROOTS,
         path_setting: true,
         install: Install::Pinned(RIZIN_PINS),
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: NO_STRS,
+        notes: "Pinned SHA-256 zip on Windows x64; install via package manager on macOS/Linux.",
     },
     manual("rtl433", "rtl_433", "Decoding radio recordings", &["rtl_433"], &["rtl_433.exe"]),
     ExternalEngine {
@@ -583,7 +749,433 @@ pub const ENGINES: &[ExternalEngine] = &[
         known_roots: NO_ROOTS,
         path_setting: true,
         install: Install::Pinned(VINEFLOWER_PINS),
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["java"],
+        env_vars: NO_STRS,
+        notes: "Pinned SHA-256 JAR download; requires Java runtime.",
     },
+    // ---- Extended reverse-engineering workbench catalog (isolated env / managed store) ----
+    catalog_tool(CatalogSpec {
+        id: "python",
+        name: "Python 3 (managed venv base)",
+        needed_for: "Runs isolated Python reverse-engineering workers (Triton, LIEF, Kaitai, msynth, DEX helpers)",
+        exes: &["python3", "python"],
+        exes_windows: &["python.exe", "py.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["CRAFT_PYTHON_VENV", "VIRTUAL_ENV", "PYTHON"],
+        notes: "Python >= 3.9 recommended; Craft Anything isolates packages in managed venvs without mutating system PATH.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "node",
+        name: "Node.js",
+        needed_for: "Runs JavaScript deobfuscation and browser MCP helpers (jshookmcp)",
+        exes: &["node"],
+        exes_windows: &["node.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: NO_STRS,
+        notes: "Required for Node-based MCP helpers such as jshookmcp.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "jdk8",
+        name: "JDK 8 (Unidbg isolated)",
+        needed_for: "Dedicated JDK 8 with javac for building and running Unidbg Android native emulation",
+        exes: &["java"],
+        exes_windows: &["java.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["UNIDBG_JAVA_HOME"],
+        notes: "Strictly JDK 8 (1.8) stored in UNIDBG_JAVA_HOME; kept isolated from default JAVA_HOME because JDK 9+ conflicts with com.github.unidbg.Module.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "radare2",
+        name: "radare2",
+        needed_for: "Native binary disassembly, scripting, and r2mcp host",
+        exes: &["r2", "radare2"],
+        exes_windows: &["r2.exe", "radare2.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["R2_PREFIX"],
+        notes: "Install locally via package manager or official release; prerequisite for r2mcp.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "unidbg",
+        name: "Unidbg (Android Native Emulator)",
+        needed_for: "ARM32/ARM64 Android native .so JNI emulation without a device",
+        exes: &["unidbg"],
+        exes_windows: &["unidbg.bat", "unidbg.cmd"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::ManualBuildRequired,
+        prerequisites: &["jdk8"],
+        env_vars: &["UNIDBG_HOME", "UNIDBG_ROOT", "UNIDBG_DIR", "UNIDBG_JAR"],
+        notes: "Requires JDK 8 (UNIDBG_JAVA_HOME) and a built multi-module Unidbg reactor tree (unidbg-api + unidbg-android).",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "ida",
+        name: "IDA Pro",
+        needed_for: "Commercial interactive disassembler, Hex-Rays decompiler, and idalib/IDA-MCP backend",
+        exes: &["idat64", "idat", "ida64", "ida"],
+        exes_windows: &["idat64.exe", "idat.exe", "ida64.exe", "ida.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::CommercialManual,
+        prerequisites: NO_STRS,
+        env_vars: &["IDADIR", "IDAUSR"],
+        notes: "Commercial license required; install manually and configure IDADIR (never auto-downloaded).",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "triton",
+        name: "Triton Binary Analysis",
+        needed_for: "Dynamic symbolic execution, taint analysis, and trace lifting",
+        exes: &["triton-python"],
+        exes_windows: &["triton-python.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::ManualBuildRequired,
+        prerequisites: &["python"],
+        env_vars: &["TRITON_PYTHON"],
+        notes: "Installed into an isolated Python venv (verifies `from triton import TritonContext, ARCH`, rejecting NVIDIA Triton); macOS arm64 builds from source (cmake/ninja/C++).",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "vmpdump",
+        name: "VMPDump",
+        needed_for: "VMProtect process memory dumping and PE import reconstruction",
+        exes: &[],
+        exes_windows: &["VMPDump.exe"],
+        platform: PlatformSupport::WindowsX64Only,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["VMPDUMP_PATH", "VMP_TOOLS_DIR"],
+        notes: "Strictly Windows x86_64 only (depends on Win32 debug APIs; unavailable on macOS/Linux).",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "mergen",
+        name: "Mergen",
+        needed_for: "Native function lifter and VMProtect/obfuscated control-flow simplification",
+        exes: &["mergen", "lifter"],
+        exes_windows: &["lifter-windows-iced.exe", "mergen.exe"],
+        platform: PlatformSupport::WindowsX64PrebuiltOrManualBuild,
+        access: AccessKind::ManualBuildRequired,
+        prerequisites: NO_STRS,
+        env_vars: &["MERGEN_PATH", "VMP_TOOLS_DIR"],
+        notes: "Prebuilt binary ships for Windows x64; macOS/Linux requires manual native compilation.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "novmp",
+        name: "NoVmp",
+        needed_for: "Legacy VMProtect 3.0–3.5 x64 devirtualizer",
+        exes: &["novmp"],
+        exes_windows: &["NoVmp.exe", "novmp.exe"],
+        platform: PlatformSupport::WindowsX64PrebuiltOrManualBuild,
+        access: AccessKind::ManualBuildRequired,
+        prerequisites: NO_STRS,
+        env_vars: &["NOVMP_PATH", "VMP_TOOLS_DIR"],
+        notes: "Prebuilt binary ships for Windows x64; macOS/Linux requires manual x86-64 build.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "dexkit",
+        name: "DexKit Structural Search",
+        needed_for: "High-speed DEX bytecode structural search across obfuscated Android apps",
+        exes: &["dexkit-bridge"],
+        exes_windows: &["dexkit-bridge.bat"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::ManualBuildRequired,
+        prerequisites: &["java"],
+        env_vars: &["DEXKIT_HOME"],
+        notes: "Requires Java runtime plus host JNI library (libdexkit) and bridge JAR.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "capa",
+        name: "Mandiant capa",
+        needed_for: "Automated executable capability and ATT&CK behavior detection",
+        exes: &["capa"],
+        exes_windows: &["capa.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["CAPA_PATH", "CAPA_BIN", "CAPA_RULES_PATH", "CAPA_RULES_DIR"],
+        notes: "Requires both capa executable and a matching capa-rules YAML directory.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "kaitaistruct",
+        name: "Kaitai Struct (ksc + runtime)",
+        needed_for: "Declarative binary protocol and file-format parsing (.ksy)",
+        exes: &["ksc", "kaitai-struct-compiler"],
+        exes_windows: &["ksc.bat", "kaitai-struct-compiler.bat"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["java", "python"],
+        env_vars: &["KAITAI_STRUCT_COMPILER", "KSC_PATH"],
+        notes: "Compiler (ksc) needs Java; Python runtime (`kaitaistruct`) runs in an isolated venv.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "lief",
+        name: "LIEF",
+        needed_for: "Programmatic ELF/PE/Mach-O inspection and binary instrumentation",
+        exes: &["lief-python"],
+        exes_windows: &["lief-python.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["python"],
+        env_vars: &["LIEF_PYTHON"],
+        notes: "Installed into an isolated Python venv (never mutates global Python site-packages).",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "sofixer",
+        name: "SoFixer",
+        needed_for: "Rebuilding dumped Android ELF/SO section headers and dynamic tables (32/64-bit)",
+        exes: &["SoFixer64", "SoFixer32", "SoFixer"],
+        exes_windows: &["SoFixer64.exe", "SoFixer32.exe", "SoFixer.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::ManualBuildRequired,
+        prerequisites: NO_STRS,
+        env_vars: &["SOFIXER_HOME", "SOFIXER_PATH", "SOFIXER32_PATH", "SOFIXER_32_PATH"],
+        notes: "Requires CMake + C++ compiler to build SoFixer32 and SoFixer64 matching target arch.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "qbdi",
+        name: "QBDI",
+        needed_for: "Dynamic binary instrumentation and instruction-level trace capture",
+        exes: &["QBDIPreload"],
+        exes_windows: &["QBDI.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["frida"],
+        env_vars: &["QBDI_HOME"],
+        notes: "Paired with Frida (`frida-qbdi.js`) and architecture-matched QBDI native libraries.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "mitmproxy",
+        name: "mitmproxy",
+        needed_for: "Interactive HTTP/HTTPS/WebSocket traffic interception and .mitm capture",
+        exes: &["mitmproxy", "mitmdump", "mitmweb"],
+        exes_windows: &["mitmproxy.exe", "mitmdump.exe", "mitmweb.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: NO_STRS,
+        notes: "Install via brew/pipx/choco; only required for live capture or .mitm files (HAR/PCAP work offline).",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "hbctool",
+        name: "hbctool",
+        needed_for: "React Native Hermes bytecode (HBC) disassembly and patching",
+        exes: &["hbctool"],
+        exes_windows: &["hbctool.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["python"],
+        env_vars: NO_STRS,
+        notes: "Installed in an isolated Python venv.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "hermes-dec",
+        name: "hermes-dec",
+        needed_for: "Hermes bytecode (HBC) disassembler and decompiler",
+        exes: &["hbc-disassembler", "hbc-decompiler"],
+        exes_windows: &["hbc-disassembler.exe", "hbc-decompiler.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["python"],
+        env_vars: NO_STRS,
+        notes: "Installed in an isolated Python venv.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "blutter",
+        name: "Blutter",
+        needed_for: "Flutter Android libapp.so AOT Dart snapshot reverse engineering",
+        exes: &["blutter"],
+        exes_windows: &["blutter.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::ManualBuildRequired,
+        prerequisites: &["python"],
+        env_vars: &["BLUTTER_HOME"],
+        notes: "Requires Python venv plus native C++20/CMake/Ninja/ICU/Capstone build prerequisites.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "il2cppdumper",
+        name: "Il2CppDumper",
+        needed_for: "Unity IL2CPP metadata and binary symbol/script recovery",
+        exes: &["Il2CppDumper", "il2cppdumper"],
+        exes_windows: &["Il2CppDumper.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["IL2CPPDUMPER_HOME"],
+        notes: "Native executable on Windows; requires .NET runtime wrapper on macOS/Linux.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "blackdex",
+        name: "BlackDex",
+        needed_for: "On-device Android DEX runtime unpacker",
+        exes: &["blackdex"],
+        exes_windows: &["blackdex.bat"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::DeviceApk,
+        prerequisites: &["adb"],
+        env_vars: NO_STRS,
+        notes: "Deploys app-BlackDex32/64.apk onto a connected Android device via adb.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "simplify",
+        name: "Simplify",
+        needed_for: "Dalvik virtual execution and string/reflection deobfuscator",
+        exes: &["simplify"],
+        exes_windows: &["simplify.bat", "simplify.cmd"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["java"],
+        env_vars: NO_STRS,
+        notes: "Runs as a JVM tool; requires Java runtime.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "msynth",
+        name: "msynth",
+        needed_for: "Mixed Boolean-Arithmetic (MBA) expression simplification",
+        exes: &["msynth"],
+        exes_windows: &["msynth.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["python"],
+        env_vars: NO_STRS,
+        notes: "Runs in an isolated Python venv with z3-solver and miasm.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "d810-ng",
+        name: "D810-ng",
+        needed_for: "Hex-Rays microcode CFG/obfuscation simplification plugin",
+        exes: &["d810-ng"],
+        exes_windows: &["d810-ng.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::CommercialManual,
+        prerequisites: &["python", "ida"],
+        env_vars: NO_STRS,
+        notes: "Requires IDA Pro with Hex-Rays decompiler and Python runtime.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "frida-dexdump",
+        name: "frida-dexdump",
+        needed_for: "Runtime DEX dumping from Android app memory via Frida",
+        exes: &["frida-dexdump"],
+        exes_windows: &["frida-dexdump.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["frida", "python"],
+        env_vars: NO_STRS,
+        notes: "Installed in an isolated Python venv; requires Frida.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "tritondse",
+        name: "TritonDSE",
+        needed_for: "Automated symbolic execution path exploration built on Triton",
+        exes: &["tritondse"],
+        exes_windows: &["tritondse.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["python", "triton"],
+        env_vars: NO_STRS,
+        notes: "Shares Triton's isolated Python venv.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "x64dbg-mcp",
+        name: "x64dbg MCP",
+        needed_for: "MCP bridge for x64dbg Windows user-mode native debugging",
+        exes: &["x64dbg-mcp", "x64dbg_automate"],
+        exes_windows: &["x64dbg-mcp.exe", "x64dbg_automate.exe"],
+        platform: PlatformSupport::CrossPlatformBridgeLocalWindows,
+        access: AccessKind::OpenSource,
+        prerequisites: &["python"],
+        env_vars: &["X64DBG_PATH"],
+        notes: "Python MCP bridge works cross-platform over ZMQ; local x64dbg debugger itself is Windows-only.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "ghidra-mcp",
+        name: "Ghidra MCP",
+        needed_for: "MCP bridge exposing live Ghidra project analysis",
+        exes: &["ghidra-mcp", "ghidra_mcp"],
+        exes_windows: &["ghidra-mcp.exe", "ghidra_mcp.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["python", "ghidra"],
+        env_vars: NO_STRS,
+        notes: "Requires Python >= 3.10 and Ghidra 12+ with the GhidraMCP extension enabled.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "r2mcp",
+        name: "radare2 MCP",
+        needed_for: "MCP bridge for radare2 native analysis",
+        exes: &["r2mcp"],
+        exes_windows: &["r2mcp.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["radare2"],
+        env_vars: &["R2PM_BINDIR", "R2PM_PREFIX", "R2_PREFIX"],
+        notes: "Installed via r2pm; requires radare2.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "jshookmcp",
+        name: "jshook MCP",
+        needed_for: "Browser hook, JS deobfuscation (webcrack), and WebSocket/CDP inspection MCP",
+        exes: &["jshookmcp", "jshook"],
+        exes_windows: &["jshookmcp.cmd", "jshook.cmd"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["node"],
+        env_vars: NO_STRS,
+        notes: "Requires Node.js runtime; manages @jshookmcp/jshook + webcrack in isolated store.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "zipalign",
+        name: "zipalign",
+        needed_for: "Aligns uncompressed APK entries before signing",
+        exes: &["zipalign"],
+        exes_windows: &["zipalign.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["ANDROID_HOME", "ANDROID_SDK_ROOT"],
+        notes: "Provided by Android SDK build-tools.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "apksigner",
+        name: "apksigner",
+        needed_for: "Signs and verifies rebuilt Android APKs (v1/v2/v3)",
+        exes: &["apksigner"],
+        exes_windows: &["apksigner.bat"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["java"],
+        env_vars: &["ANDROID_HOME", "ANDROID_SDK_ROOT"],
+        notes: "Provided by Android SDK build-tools; requires Java.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "baksmali",
+        name: "baksmali / smali",
+        needed_for: "Assembling and disassembling Android DEX bytecode",
+        exes: &["baksmali"],
+        exes_windows: &["baksmali.bat"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: &["java"],
+        env_vars: &["SMALI_HOME"],
+        notes: "Requires Java runtime.",
+    }),
+    catalog_tool(CatalogSpec {
+        id: "dexdump",
+        name: "dexdump",
+        needed_for: "Inspecting Android DEX structures and bytecode listings",
+        exes: &["dexdump"],
+        exes_windows: &["dexdump.exe"],
+        platform: PlatformSupport::Any,
+        access: AccessKind::OpenSource,
+        prerequisites: NO_STRS,
+        env_vars: &["ANDROID_HOME", "ANDROID_SDK_ROOT"],
+        notes: "Provided by Android SDK build-tools.",
+    }),
 ];
 
 #[cfg(test)]
@@ -596,14 +1188,28 @@ mod tests {
         let mut seen = HashSet::new();
         for e in ENGINES {
             assert!(seen.insert(e.id), "duplicate engine id {}", e.id);
-            assert!(!e.id.is_empty() && e.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()), "bad id {}", e.id);
+            assert!(
+                !e.id.is_empty()
+                    && !e.id.starts_with('-')
+                    && !e.id.ends_with('-')
+                    && !e.id.contains("--")
+                    && e.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "bad id {}",
+                e.id
+            );
             assert!(!e.name.is_empty() && !e.needed_for.is_empty(), "{} needs a name and a purpose", e.id);
             assert!(!e.exes.is_empty() || !e.exes_windows.is_empty(), "{} has no executables", e.id);
             assert!(e.exes_windows.iter().all(|x| x.ends_with(".exe") || x.ends_with(".bat") || x.ends_with(".cmd")), "{}", e.id);
             assert!(e.exes.iter().all(|x| !x.contains('.')), "{}: unix names have no extension", e.id);
+            if e.path_setting {
+                assert!(e.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()), "path_setting id {} must be a valid ToolPaths Rust field", e.id);
+            }
+            for prereq in e.prerequisites {
+                assert!(ENGINES.iter().any(|p| p.id == *prereq), "{} references unknown prerequisite {}", e.id, prereq);
+            }
         }
-        // Ghidra's folder is its own setting; every other engine has a path override.
-        assert!(ENGINES.iter().all(|e| e.path_setting == (e.id != "ghidra")));
+        // Ghidra's folder is its own setting; extended catalog tools use managed env / store.
+        assert!(!ENGINES.iter().find(|e| e.id == "ghidra").unwrap().path_setting);
     }
 
     /// An install replaces its engine's store folder whole, so two engines sharing one (an engine
