@@ -4356,7 +4356,13 @@ struct AsksConsent {
 
 impl Conversation for AsksConsent {
     fn send(&mut self, _text: &str) {
-        let ask = |id: &str, tool: &str| AgentEvent::ConsentNeeded { call_id: id.into(), tool: tool.into(), title: tool.into(), explanation: String::new() };
+        let ask = |id: &str, tool: &str| AgentEvent::ConsentNeeded {
+            call_id: id.into(),
+            tool: tool.into(),
+            title: tool.into(),
+            explanation: String::new(),
+            subagent_id: None,
+        };
         self.events = vec![
             ask("1", "build_command_run"),
             ask("2", "plugin_tool"),

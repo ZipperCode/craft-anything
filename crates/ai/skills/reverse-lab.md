@@ -42,3 +42,8 @@ You are orchestrating a reverse-engineering investigation inside Craft Anything.
 ## 5. Context Budget Discipline
 - Start with summaries (`detail: "summary"` when supported) and page through large records with `core_evidence_browse` or `read_tool_artifact`.
 - Never repeat an identical failing tool call without changing parameters or applying a recovery plan.
+
+## 6. Parallel Subagent Delegation
+- For multi-module or multi-format investigations (e.g. APK DEX + native `.so` + network capture), dispatch independent slices concurrently via `task_spawn` with `target_scope` and `format_hints` so each subagent autoloads its own domain skill and restricted toolset.
+- Never delegate single-step reads or trivial lookups; keep them in the main loop.
+- Collect structured `SubagentHandoff` payloads and merged `ev_*` IDs with `task_wait` (or abort with `task_cancel`), then verify evidence in the parent loop before recording terminal workflow sign-off.

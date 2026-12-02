@@ -51,7 +51,7 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
                 None => chat.push(ChatItem::Tool { call_id, tool, ok: Some(ok), summary, evidence_id, evidence: None }),
             }
         }
-        AgentEvent::ConsentNeeded { call_id, tool, title, explanation } => {
+        AgentEvent::ConsentNeeded { call_id, tool, title, explanation, .. } => {
             end_streaming(chat);
             chat.push(ChatItem::Consent { call_id, tool, title, explanation, answer: None });
         }
@@ -72,6 +72,22 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
                 end_streaming(chat);
                 chat.push(ChatItem::Status(receipt.summary));
             }
+        }
+        AgentEvent::SubagentStarted { id, name, skills, .. } => {
+            let tag = if skills.is_empty() { String::new() } else { format!(" [{}]", skills.join(", ")) };
+            chat.push(ChatItem::Status(format!("Subagent {name} ({id}) started{tag}")));
+        }
+        AgentEvent::SubagentProgress { name, status, .. } => {
+            let line = format!("Subagent {name}: {status}");
+            if let Some(ChatItem::Status(s)) = chat.last_mut() {
+                *s = line;
+            } else {
+                chat.push(ChatItem::Status(line));
+            }
+        }
+        AgentEvent::SubagentFinished { id, name, ok, summary, .. } => {
+            let state = if ok { "finished" } else { "stopped" };
+            chat.push(ChatItem::Status(format!("Subagent {name} ({id}) {state}: {summary}")));
         }
         AgentEvent::TurnDone { backend, .. } => {
             if matches!(chat.last(), Some(ChatItem::Status(_))) {
@@ -837,7 +853,10 @@ mod tests {
                 evidence_id: Some("ev".into()),
             },
         );
-        apply_event(&mut chat, AgentEvent::ConsentNeeded { call_id: "c2".into(), tool: "run".into(), title: "Run it".into(), explanation: "runs".into() });
+        apply_event(
+            &mut chat,
+            AgentEvent::ConsentNeeded { call_id: "c2".into(), tool: "run".into(), title: "Run it".into(), explanation: "runs".into(), subagent_id: None },
+        );
         apply_event(
             &mut chat,
             AgentEvent::TurnDone {

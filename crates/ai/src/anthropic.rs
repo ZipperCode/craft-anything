@@ -369,6 +369,10 @@ impl ChatModel for Anthropic {
     fn model(&self) -> String {
         self.model.clone()
     }
+
+    fn fork(&self) -> Option<Box<dyn ChatModel>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 /// Marker for tool input that wasn't valid JSON.

@@ -547,6 +547,7 @@ impl AcpCore {
             tool: if s("kind").is_empty() { "other".into() } else { s("kind") },
             title: title.clone(),
             explanation: format!("{} wants to: {title}", self.agent_name),
+            subagent_id: None,
         })]
     }
 

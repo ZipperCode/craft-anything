@@ -276,6 +276,18 @@ impl RawLog {
             AgentEvent::DeliveryReceipt { receipt } => {
                 self.push(RawKind::Note, None, None, &receipt.summary);
             }
+            AgentEvent::SubagentStarted { id, name, skills, task } => {
+                let skill_list = if skills.is_empty() { "none".to_string() } else { skills.join(", ") };
+                self.push(RawKind::Note, None, Some(id.clone()), &format!("Subagent {name} ({id}) started [skills: {skill_list}]: {task}"));
+            }
+            AgentEvent::SubagentProgress { id, name, status, tool } => {
+                self.push(RawKind::Note, tool.clone(), Some(id.clone()), &format!("Subagent {name} ({id}): {status}"));
+            }
+            AgentEvent::SubagentFinished { id, name, ok, summary, evidence_ids, .. } => {
+                let ev = if evidence_ids.is_empty() { String::new() } else { format!(" [{}]", evidence_ids.join(", ")) };
+                let state = if *ok { "finished" } else { "stopped" };
+                self.push(RawKind::Note, None, Some(id.clone()), &format!("Subagent {name} ({id}) {state}: {summary}{ev}"));
+            }
             AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, .. } => {
                 let usage = if *tokens_unknown { "token count unknown".to_string() } else { format!("{input_tokens} tokens in, {output_tokens} out") };
                 self.push(RawKind::Note, None, None, &format!("{backend}: turn done ({usage})"));

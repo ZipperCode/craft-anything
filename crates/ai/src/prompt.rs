@@ -35,6 +35,18 @@ The user is experienced. Be terse and precise: addresses, symbol names, evidence
 const REBUILD_NOTE: &str = "\
 Rebuild mode: preserve user-visible behavior backed by evidence, work cleanly inside the project workspace, and verify builds and checks after edits.";
 
+const SUBAGENT_DELEGATION: &str = "\
+Parallel subagents (task_spawn / task_wait / task_cancel):
+- Use task_spawn only for independent multi-step reverse-engineering slices (e.g. APK DEX, native .so, network capture) with target_scope and format_hints for automatic skill/toolset routing; do not delegate single-step reads.
+- Collect structured SubagentHandoff results and merged ev_* IDs via task_wait (or abort with task_cancel); subagents cannot sign off terminal workflow criteria, waive acceptance, approve dependencies, or delete protected artifacts.";
+/// Isolation and handoff contract injected into a subagent's system prompt.
+#[derive(Debug, Clone, Copy)]
+pub struct SubagentPromptNote<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub policy: &'a str,
+}
+
 /// Inputs for composing the system prompt.
 ///
 /// Keeps the static methodology, audience, mode, and selected skills in a stable prefix for
@@ -51,8 +63,11 @@ pub struct PromptContext<'a> {
     pub investigation: &'a str,
     pub workflow_summary: Option<&'a str>,
     pub evidence_summary: Option<&'a str>,
+    /// True when parallel subagent meta-tools (`task_spawn` / `task_wait` / `task_cancel`) are offered.
+    pub subagents: bool,
+    /// Present only inside an isolated subagent loop.
+    pub subagent: Option<SubagentPromptNote<'a>>,
 }
-
 /// Build the system prompt dynamically from selected skills plus current investigation, workflow,
 /// and evidence summaries while keeping the leading prefix stable for prompt caching.
 ///
@@ -66,9 +81,23 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
         "Analysis mode: Deep. Use every tool that helps: our own engines read a target's code, files and pages, and Ghidra adds its decompiler when it's installed. Evidence records which engine produced it."
     };
     let mut out = String::from(METHOD);
-    if ctx.memory {
+    if ctx.memory && ctx.subagent.is_none() {
         out.push_str("\n\n");
         out.push_str(MEMORY);
+        if ctx.subagents && !ctx.rebuild {
+            out.push_str("\n\n");
+            out.push_str(SUBAGENT_DELEGATION);
+        }
+    }
+    if let Some(sub) = ctx.subagent {
+        out.push_str("\n\n");
+        out.push_str(&format!(
+            "Subagent isolation contract (id: {}, name: {}, policy: {}):\n\
+             - You are running in an isolated child investigation with recursion depth 0. Do NOT call task_spawn, task_wait, or task_cancel.\n\
+             - You cannot execute terminal workflow sign-off, acceptance waivers, delivery approvals, refutation cascades, knowledge promotion, or protected artifact deletion; the parent agent verifies and advances workflow state.\n\
+             - Cite real evidence IDs (ev_*) produced by your tools and end with a concise JSON handoff containing: sample_summary, target_locations, evidence_ids, hypotheses, experiments, remaining_acceptance, final_summary.",
+            sub.id, sub.name, sub.policy
+        ));
     }
     out.push_str("\n\n");
     out.push_str(if ctx.beginner { BEGINNER } else { EXPERIENCED });
@@ -167,10 +196,13 @@ mod tests {
             investigation: "{\"brief\":\"apk\"}",
             workflow_summary: Some("wf_1: active (G1)"),
             evidence_summary: Some("3 evidence records"),
+            subagents: true,
+            subagent: None,
         });
         assert!(full.contains("### Skill: android-reverse"));
         assert!(full.contains("wf_1: active (G1)"));
         assert!(full.contains("3 evidence records"));
+        assert!(full.contains("task_spawn"));
         // Prefix before "## Investigation so far" is stable when only dynamic tail changes.
         let full_updated = build_system_prompt(&PromptContext {
             beginner: false,
@@ -181,6 +213,8 @@ mod tests {
             investigation: "{\"brief\":\"apk v2\"}",
             workflow_summary: Some("wf_1: active (G2)"),
             evidence_summary: Some("5 evidence records"),
+            subagents: true,
+            subagent: None,
         });
         let prefix_a = full.split("## Investigation so far").next().unwrap_or_default();
         let prefix_b = full_updated.split("## Investigation so far").next().unwrap_or_default();
@@ -195,10 +229,13 @@ mod tests {
             investigation: "{}",
             workflow_summary: Some("wf_1: active"),
             evidence_summary: Some("1 record"),
+            subagents: false,
+            subagent: None,
         });
         assert!(lean.contains("Rebuild mode"));
         assert!(!lean.contains("android-reverse"));
         assert!(!lean.contains("core_workflow_create"));
         assert!(!lean.contains("core_brief_write"));
+        assert!(!lean.contains("task_spawn"));
     }
 }

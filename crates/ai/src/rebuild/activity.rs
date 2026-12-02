@@ -248,6 +248,11 @@ impl Activity {
                 AgentEvent::ConsentNeeded { title, .. } => new.push((LineKind::Note, format!("Asking permission: {title}"))),
                 AgentEvent::InteractivePrompt { title, .. } => new.push((LineKind::Note, format!("Waiting for decision: {title}"))),
                 AgentEvent::DeliveryReceipt { receipt } => new.push((LineKind::Note, receipt.summary.clone())),
+                AgentEvent::SubagentStarted { name, task, .. } => new.push((LineKind::Started, format!("Subagent {name}: {}", cut(task, LONGEST_WORDS)))),
+                AgentEvent::SubagentProgress { name, status, .. } => new.push((LineKind::Note, format!("Subagent {name}: {}", cut(status, LONGEST_RESULT)))),
+                AgentEvent::SubagentFinished { name, ok, summary, .. } => {
+                    new.push((if *ok { LineKind::Done } else { LineKind::Failed }, format!("Subagent {name}: {}", cut(summary, LONGEST_RESULT))));
+                }
                 // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
                 AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. } => {
                     state.going.clear();

@@ -32,6 +32,7 @@ pub mod rebuild;
 pub mod receipt;
 pub mod skills;
 pub mod ssh;
+pub mod subagent;
 pub mod window;
 pub use agent::FULL_TOOLS_BUDGET;
 pub use billing::{Billing, SignIn, billing_of};
@@ -518,6 +519,8 @@ pub enum AgentEvent {
         tool: String,
         title: String,
         explanation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
     },
     /// One assistant turn finished.
     TurnDone {
@@ -559,10 +562,38 @@ pub enum AgentEvent {
         options: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_option: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
     },
     /// End-of-turn reconciled delivery receipt for workflows touched in this turn.
     DeliveryReceipt {
         receipt: receipt::DeliveryReceipt,
+    },
+    /// A background reverse-engineering subagent was spawned.
+    SubagentStarted {
+        id: String,
+        name: String,
+        #[serde(default)]
+        skills: Vec<String>,
+        task: String,
+    },
+    /// Incremental status or tool progress from a running subagent.
+    SubagentProgress {
+        id: String,
+        name: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+    },
+    /// A subagent finished with a structured handoff and merged evidence IDs.
+    SubagentFinished {
+        id: String,
+        name: String,
+        ok: bool,
+        summary: String,
+        #[serde(default)]
+        evidence_ids: Vec<String>,
+        handoff: Box<subagent::SubagentHandoff>,
     },
 }
 
@@ -655,7 +686,7 @@ pub(crate) fn journal_text(t: &str) -> String {
 /// A model reached through an ssh tunnel; the tunnel lives as long as the model.
 struct Tunneled {
     inner: Box<dyn ChatModel>,
-    _tunnel: ssh::Tunnel,
+    _tunnel: Arc<craft_anything_platform::sync::Mutex<ssh::Tunnel>>,
 }
 
 impl ChatModel for Tunneled {
@@ -669,6 +700,10 @@ impl ChatModel for Tunneled {
 
     fn context_window(&self) -> Option<window::Window> {
         self.inner.context_window()
+    }
+
+    fn fork(&self) -> Option<Box<dyn ChatModel>> {
+        self.inner.fork().map(|inner| Box::new(Tunneled { inner, _tunnel: self._tunnel.clone() }) as Box<dyn ChatModel>)
     }
 }
 
@@ -1450,7 +1485,7 @@ impl AiHub {
             BackendKind::AgentCli => return Err(ToolError::invalid(format!("{} is an agent app, not an API backend.", c.name))),
         };
         let model = match tunnel {
-            Some(t) => Box::new(Tunneled { inner: model, _tunnel: t }) as Box<dyn ChatModel>,
+            Some(t) => Box::new(Tunneled { inner: model, _tunnel: Arc::new(craft_anything_platform::sync::Mutex::new(t)) }) as Box<dyn ChatModel>,
             None => model,
         };
         let model = match pace::gap(e.options.requests_per_minute) {

@@ -267,6 +267,17 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
                         eprintln!("· {}", receipt.summary);
                     }
                 }
+                AgentEvent::SubagentStarted { id, name, skills, .. } if !jsonl => {
+                    let s = if skills.is_empty() { String::new() } else { format!(" [{}]", skills.join(", ")) };
+                    eprintln!("⇉ subagent {name} ({id}) started{s}");
+                }
+                AgentEvent::SubagentProgress { id, name, status, .. } if !jsonl => {
+                    eprintln!("  · {name} ({id}): {status}");
+                }
+                AgentEvent::SubagentFinished { id, name, ok, summary, evidence_ids, .. } if !jsonl => {
+                    let ev = if evidence_ids.is_empty() { String::new() } else { format!(" [{}]", evidence_ids.join(", ")) };
+                    eprintln!("{} subagent {name} ({id}): {summary}{ev}", if *ok { "✓" } else { "✗" });
+                }
                 AgentEvent::Error { message, remediation, log } => {
                     code = 1;
                     if !jsonl {

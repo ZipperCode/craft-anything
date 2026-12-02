@@ -882,3 +882,678 @@ fn normal_termination_emits_accurately_reconciled_delivery_receipt_without_extra
     assert!(saved.is_file(), "persisted receipt file must exist at {}", saved.display());
     assert!(saved.starts_with(dir.path().join("demo.cany/investigation/receipts")));
 }
+
+// ============================================================================
+// Goal 4: Native In-Process Parallel Subagent Task Orchestrator Tests
+// ============================================================================
+
+type TurnHandler = Arc<dyn Fn(&TurnRequest<'_>, &Stop) -> Result<TurnResult, ToolError> + Send + Sync>;
+
+/// Thread-safe programmable ChatModel that supports `fork()` for parallel subagents.
+struct ForkableModel {
+    handler: TurnHandler,
+}
+
+impl ForkableModel {
+    fn new(f: impl Fn(&TurnRequest<'_>, &Stop) -> Result<TurnResult, ToolError> + Send + Sync + 'static) -> Self {
+        Self { handler: Arc::new(f) }
+    }
+}
+
+impl ChatModel for ForkableModel {
+    fn model(&self) -> String {
+        "forkable-mock".into()
+    }
+
+    fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+        let res = (self.handler)(req, stop);
+        if let Ok(t) = &res {
+            for b in &t.message.blocks {
+                if let Block::Text { text } = b {
+                    on_delta(Delta::Text(text.clone()));
+                }
+            }
+        }
+        res
+    }
+
+    fn fork(&self) -> Option<Box<dyn ChatModel>> {
+        Some(Box::new(Self { handler: self.handler.clone() }))
+    }
+}
+
+fn forkable_slot(model: ForkableModel) -> ModelSlot {
+    ModelSlot { name: "ForkableMock".into(), model: Box::new(model), local: false, effort: None, max_turns: 20, context_tokens: 0, tools: Default::default() }
+}
+
+fn is_subagent_request(req: &TurnRequest<'_>) -> bool {
+    req.system.contains("Subagent isolation contract")
+}
+
+fn last_tool_results(req: &TurnRequest<'_>) -> Vec<(String, bool, String)> {
+    let Some(last) = req.messages.last() else { return Vec::new() };
+    last.blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, content, is_error } => Some((tool_use_id.clone(), *is_error, content.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn make_evidence(id: &str, op: &str, summary: &str, result: Value) -> ToolOutput {
+    let mut ev = EvidenceBuilder::new(op, Subject::default(), Environment::builtin(true)).summary(summary).result(result).build().unwrap();
+    ev.id = id.to_string();
+    ToolOutput::Evidence(Box::new(ev))
+}
+
+#[test]
+fn subagents_parallel_android_and_native_routing_and_handoff() {
+    use craft_anything_ai::subagent::{SubagentHandoff, SubagentStatus, SubagentWaitReport};
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let host = Arc::new(MockHost {
+        tool_catalog: vec![
+            ("core_target_triage".into(), Toolset::Core, Effects::READ_ONLY),
+            ("android_package_show".into(), Toolset::Android, Effects::READ_ONLY),
+            ("native_layout_show".into(), Toolset::Native, Effects::READ_ONLY),
+            ("web_page_show".into(), Toolset::Browser, Effects::READ_ONLY),
+        ],
+        skill_ctx: SkillSelectionContext::default(),
+        spill_dir: None,
+        calls: Mutex::default(),
+        progress: Mutex::default(),
+        handler: Box::new(|id, _input, _consent| match id {
+            "android_package_show" => {
+                Ok(make_evidence("ev_apk_001", "android_package_show", "APK package com.example.demo", json!({"package": "com.example.demo"})))
+            }
+            "native_layout_show" => Ok(make_evidence("ev_elf_002", "native_layout_show", "ELF64 arm64 libcrypto.so", json!({"arch": "aarch64"}))),
+            _ => Ok(ToolOutput::Value(json!({"ok": true}))),
+        }),
+    });
+
+    // Barrier proves both subagents genuinely execute in parallel on separate threads.
+    let parallel_barrier = Arc::new(Barrier::new(2));
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let apk_seen = Arc::new(Mutex::new(None::<(String, Vec<String>)>));
+    let elf_seen = Arc::new(Mutex::new(None::<(String, Vec<String>)>));
+    let wait_payload = Arc::new(Mutex::new(None::<SubagentWaitReport>));
+
+    let barrier_c = parallel_barrier.clone();
+    let parent_step_c = parent_step.clone();
+    let apk_seen_c = apk_seen.clone();
+    let elf_seen_c = elf_seen.clone();
+    let wait_payload_c = wait_payload.clone();
+
+    let model = ForkableModel::new(move |req, _stop| {
+        if !is_subagent_request(req) {
+            let step = parent_step_c.fetch_add(1, Ordering::SeqCst);
+            match step {
+                0 => Ok(tool_turn(vec![(
+                    "sp1",
+                    "task_spawn",
+                    json!({
+                        "tasks": [
+                            {
+                                "name": "apk-dex",
+                                "task": "Inspect Android APK manifest and DEX entry points",
+                                "target_scope": "sample.apk",
+                                "format_hints": ["apk", "dex"]
+                            },
+                            {
+                                "name": "native-elf",
+                                "task": "Inspect ELF sections and disassemble crypto_init",
+                                "target_scope": "libcrypto.so",
+                                "format_hints": ["elf"]
+                            }
+                        ]
+                    }),
+                )])),
+                1 => Ok(tool_turn(vec![("w1", "task_wait", json!({}))])),
+                _ => {
+                    for (_, is_err, content) in last_tool_results(req) {
+                        assert!(!is_err, "task_wait failed: {content}");
+                        if let Ok(rep) = serde_json::from_str::<SubagentWaitReport>(&content) {
+                            *wait_payload_c.lock().unwrap() = Some(rep);
+                        }
+                    }
+                    Ok(text_turn("Both parallel subagents completed."))
+                }
+            }
+        } else if req.system.contains("name: apk-dex") {
+            if req.messages.len() == 1 {
+                *apk_seen_c.lock().unwrap() = Some((req.system.to_string(), req.tools.iter().map(|t| t.name.clone()).collect()));
+                barrier_c.wait();
+                Ok(tool_turn(vec![("a1", "android_package_show", json!({}))]))
+            } else {
+                Ok(text_turn(
+                    r#"```json
+{
+  "sample_summary": "Android APK com.example.demo",
+  "target_locations": ["com.example.demo.MainActivity"],
+  "evidence_ids": ["ev_apk_001"],
+  "hypotheses": ["Delegates crypto to libcrypto.so"],
+  "experiments": ["Inspected APK package metadata"],
+  "remaining_acceptance": ["Cross-check native symbol"],
+  "final_summary": "APK analysis finished."
+}
+```"#,
+                ))
+            }
+        } else {
+            if req.messages.len() == 1 {
+                *elf_seen_c.lock().unwrap() = Some((req.system.to_string(), req.tools.iter().map(|t| t.name.clone()).collect()));
+                barrier_c.wait();
+                Ok(tool_turn(vec![("e1", "native_layout_show", json!({}))]))
+            } else {
+                Ok(text_turn(
+                    r#"```json
+{
+  "sample_summary": "ELF64 aarch64 libcrypto.so",
+  "target_locations": ["0x401000 crypto_init"],
+  "evidence_ids": ["ev_elf_002"],
+  "hypotheses": ["Uses AES-GCM key schedule"],
+  "experiments": ["Inspected ELF layout"],
+  "remaining_acceptance": ["Dynamic key trace"],
+  "final_summary": "ELF analysis finished."
+}
+```"#,
+                ))
+            }
+        }
+    });
+
+    let mut conv = ApiConversation::start(host, vec![forkable_slot(model)], LoopConfig::default()).unwrap();
+    conv.send("Analyze APK and native ELF in parallel");
+    let events = drain_until_done(&mut conv, |_, _| {});
+
+    let (apk_sys, apk_tools) = apk_seen.lock().unwrap().clone().expect("apk subagent ran");
+    assert!(apk_sys.contains("### Skill: android-reverse"), "apk subagent must load android-reverse");
+    assert!(!apk_sys.contains("### Skill: native-binary-reverse"), "apk subagent must not load native-binary-reverse");
+    assert!(apk_tools.contains(&"android_package_show".to_string()));
+    assert!(!apk_tools.contains(&"native_layout_show".to_string()));
+    assert!(!apk_tools.contains(&"task_spawn".to_string()));
+
+    let (elf_sys, elf_tools) = elf_seen.lock().unwrap().clone().expect("elf subagent ran");
+    assert!(elf_sys.contains("### Skill: native-binary-reverse"), "elf subagent must load native-binary-reverse");
+    assert!(!elf_sys.contains("### Skill: android-reverse"), "elf subagent must not load android-reverse");
+    assert!(elf_tools.contains(&"native_layout_show".to_string()));
+    assert!(!elf_tools.contains(&"android_package_show".to_string()));
+    assert!(!elf_tools.contains(&"task_spawn".to_string()));
+
+    let started: Vec<_> = events.iter().filter(|e| matches!(e, AgentEvent::SubagentStarted { .. })).collect();
+    let progress: Vec<_> = events.iter().filter(|e| matches!(e, AgentEvent::SubagentProgress { .. })).collect();
+    let finished: Vec<SubagentHandoff> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::SubagentFinished { handoff, ok, .. } => {
+                assert!(*ok);
+                Some((**handoff).clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert!(!progress.is_empty());
+    assert_eq!(finished.len(), 2);
+
+    let report = wait_payload.lock().unwrap().clone().expect("task_wait returned report");
+    assert!(!report.timed_out);
+    assert_eq!(report.handoffs.len(), 2);
+    assert!(report.handoffs.iter().all(|h| h.status == SubagentStatus::Completed));
+    assert!(report.evidence_ids.contains(&"ev_apk_001".to_string()));
+    assert!(report.evidence_ids.contains(&"ev_elf_002".to_string()));
+}
+
+#[test]
+fn subagent_merges_shared_evidence_and_blocks_workflow_signoff_waiver_and_recursion() {
+    use craft_anything_ai::subagent::SubagentWaitReport;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let forbidden_invocations = Arc::new(AtomicUsize::new(0));
+    let forbidden_c = forbidden_invocations.clone();
+    let host = Arc::new(MockHost {
+        tool_catalog: vec![
+            ("core_target_triage".into(), Toolset::Core, Effects::READ_ONLY),
+            ("core_workflow_step_record".into(), Toolset::Core, Effects::MUTATES_SESSION),
+            ("core_workflow_acceptance_waive".into(), Toolset::Core, Effects::MUTATES_SESSION),
+            ("core_workflow_dependency_approve".into(), Toolset::Core, Effects::MUTATES_SESSION),
+            ("project_artifact_clean".into(), Toolset::Core, Effects::MAY_DISCARD_DATA),
+            ("native_layout_show".into(), Toolset::Native, Effects::READ_ONLY),
+            ("build_file_write".into(), Toolset::Build, Effects::WRITES_FILESYSTEM),
+        ],
+        skill_ctx: SkillSelectionContext::default(),
+        spill_dir: None,
+        calls: Mutex::default(),
+        progress: Mutex::default(),
+        handler: Box::new(move |id, _input, _consent| match id {
+            "native_layout_show" => Ok(make_evidence("ev_shared_99", "native_layout_show", "ELF shared observation", json!({"entry": "0x1000"}))),
+            "core_workflow_step_record"
+            | "core_workflow_acceptance_waive"
+            | "core_workflow_dependency_approve"
+            | "project_artifact_clean"
+            | "build_file_write" => {
+                forbidden_c.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutput::Value(json!({"should_never_run": true})))
+            }
+            _ => Ok(ToolOutput::Value(json!({"ok": true}))),
+        }),
+    });
+
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let child_errors = Arc::new(Mutex::new(Vec::<(String, bool, String)>::new()));
+    let wait_report = Arc::new(Mutex::new(None::<SubagentWaitReport>));
+
+    let parent_step_c = parent_step.clone();
+    let child_errors_c = child_errors.clone();
+    let wait_report_c = wait_report.clone();
+
+    let model = ForkableModel::new(move |req, _stop| {
+        if !is_subagent_request(req) {
+            match parent_step_c.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(tool_turn(vec![(
+                    "sp1",
+                    "task_spawn",
+                    json!({
+                        "tasks": [{
+                            "name": "elf-guardrail",
+                            "task": "Inspect ELF binary and report evidence",
+                            "format_hints": ["elf"],
+                            "policy": "read_only"
+                        }]
+                    }),
+                )])),
+                1 => Ok(tool_turn(vec![("w1", "task_wait", json!({}))])),
+                _ => {
+                    for (_, is_err, content) in last_tool_results(req) {
+                        assert!(!is_err);
+                        if let Ok(rep) = serde_json::from_str::<SubagentWaitReport>(&content) {
+                            *wait_report_c.lock().unwrap() = Some(rep);
+                        }
+                    }
+                    Ok(text_turn("Verified handoff."))
+                }
+            }
+        } else if req.messages.len() == 1 {
+            // Child tries one valid read-only tool plus forbidden terminal workflow/waiver/cleanup/recursion/write calls.
+            Ok(tool_turn(vec![
+                ("ok1", "native_layout_show", json!({})),
+                ("bad_step", "core_workflow_step_record", json!({"workflow_id": "wf_1"})),
+                ("bad_waive", "core_workflow_acceptance_waive", json!({"workflow_id": "wf_1"})),
+                ("bad_approve", "core_workflow_dependency_approve", json!({"workflow_id": "wf_1"})),
+                ("bad_clean", "project_artifact_clean", json!({"paths": ["a"]})),
+                ("bad_spawn", "task_spawn", json!({"tasks": [{"name": "nested", "task": "recurse"}]})),
+                ("bad_write", "build_file_write", json!({"path": "x"})),
+            ]))
+        } else {
+            *child_errors_c.lock().unwrap() = last_tool_results(req);
+            Ok(text_turn("Completed with ev_shared_99."))
+        }
+    });
+
+    let mut conv = ApiConversation::start(host, vec![forkable_slot(model)], LoopConfig::default()).unwrap();
+    conv.send("Run guardrail check");
+    let _events = drain_until_done(&mut conv, |_, _| {});
+
+    assert_eq!(forbidden_invocations.load(Ordering::SeqCst), 0, "no forbidden or mutating tool may ever reach the underlying host");
+    let results = child_errors.lock().unwrap().clone();
+    assert_eq!(results.len(), 7);
+    assert!(!results[0].1, "native_layout_show must succeed");
+    for (call_id, is_err, content) in &results[1..] {
+        assert!(*is_err, "forbidden call {call_id} must be rejected, got: {content}");
+        assert!(
+            content.contains("no_permission")
+                || content.contains("forbidden")
+                || content.contains("outside its allowed whitelist")
+                || content.contains("isn't enabled"),
+            "expected permission denial for {call_id}, got: {content}"
+        );
+    }
+    let rep = wait_report.lock().unwrap().clone().expect("wait report present");
+    assert_eq!(rep.evidence_ids, vec!["ev_shared_99"]);
+    assert_eq!(rep.handoffs[0].evidence_ids, vec!["ev_shared_99"]);
+}
+
+#[test]
+fn subagent_cancellation_via_task_cancel_and_parent_stop_leaves_no_leaked_threads() {
+    use craft_anything_ai::subagent::{SubagentCancelReport, SubagentStatus};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Part A: explicit task_cancel terminates a running subagent cleanly with zero thread leak.
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    let started_workers = Arc::new(AtomicUsize::new(0));
+    let cancel_report = Arc::new(Mutex::new(None::<SubagentCancelReport>));
+    let parent_step = Arc::new(AtomicUsize::new(0));
+
+    let active_c = active_workers.clone();
+    let started_c = started_workers.clone();
+    let cancel_rep_c = cancel_report.clone();
+    let parent_step_c = parent_step.clone();
+
+    let host = Arc::new(MockHost {
+        tool_catalog: vec![("native_layout_show".into(), Toolset::Native, Effects::READ_ONLY)],
+        skill_ctx: SkillSelectionContext::default(),
+        spill_dir: None,
+        calls: Mutex::default(),
+        progress: Mutex::default(),
+        handler: Box::new(|_, _, _| Ok(ToolOutput::Value(json!({"ok": true})))),
+    });
+
+    struct Guard(Arc<AtomicUsize>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    let model_a = ForkableModel::new(move |req, stop| {
+        if !is_subagent_request(req) {
+            match parent_step_c.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(tool_turn(vec![(
+                    "sp1",
+                    "task_spawn",
+                    json!({"tasks": [{"id": "slow_a", "name": "slow-a", "task": "Long ELF scan", "format_hints": ["elf"]}]}),
+                )])),
+                1 => {
+                    // Wait until child actually enters model turn before cancelling.
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while started_c.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(tool_turn(vec![("c1", "task_cancel", json!({"task_ids": ["slow_a"]}))]))
+                }
+                _ => {
+                    for (_, is_err, content) in last_tool_results(req) {
+                        assert!(!is_err);
+                        if let Ok(rep) = serde_json::from_str::<SubagentCancelReport>(&content) {
+                            *cancel_rep_c.lock().unwrap() = Some(rep);
+                        }
+                    }
+                    Ok(text_turn("Cancelled slow_a."))
+                }
+            }
+        } else {
+            active_c.fetch_add(1, Ordering::SeqCst);
+            let _g = Guard(active_c.clone());
+            started_c.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if stop.is_stopped() {
+                    return Err(ToolError::cancelled());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(text_turn("should have been cancelled"))
+        }
+    });
+
+    let mut conv_a = ApiConversation::start(host.clone(), vec![forkable_slot(model_a)], LoopConfig::default()).unwrap();
+    conv_a.send("Spawn then cancel slow_a");
+    let events_a = drain_until_done(&mut conv_a, |_, _| {});
+    assert_eq!(active_workers.load(Ordering::SeqCst), 0, "task_cancel must join child thread cleanly");
+    let rep = cancel_report.lock().unwrap().clone().expect("cancel report returned");
+    assert_eq!(rep.cancelled, vec!["slow_a"]);
+    assert!(
+        events_a
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SubagentFinished { id, ok: false, handoff, .. } if id == "slow_a" && handoff.status == SubagentStatus::Cancelled))
+    );
+
+    // Part B: parent conv.stop() cascades cancellation to all running subagents and joins them before TurnDone.
+    let active_b = Arc::new(AtomicUsize::new(0));
+    let started_b = Arc::new(AtomicUsize::new(0));
+    let parent_step_b = Arc::new(AtomicUsize::new(0));
+    let active_b_c = active_b.clone();
+    let started_b_c = started_b.clone();
+    let parent_step_b_c = parent_step_b.clone();
+
+    let model_b = ForkableModel::new(move |req, stop| {
+        if !is_subagent_request(req) {
+            match parent_step_b_c.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(tool_turn(vec![(
+                    "sp1",
+                    "task_spawn",
+                    json!({
+                        "tasks": [
+                            {"id": "long_1", "name": "long-1", "task": "Analyze ELF 1", "format_hints": ["elf"]},
+                            {"id": "long_2", "name": "long-2", "task": "Analyze ELF 2", "format_hints": ["elf"]}
+                        ]
+                    }),
+                )])),
+                1 => Ok(tool_turn(vec![("w1", "task_wait", json!({}))])),
+                _ => Ok(text_turn("done")),
+            }
+        } else {
+            active_b_c.fetch_add(1, Ordering::SeqCst);
+            let _g = Guard(active_b_c.clone());
+            started_b_c.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if stop.is_stopped() {
+                    return Err(ToolError::cancelled());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(text_turn("never"))
+        }
+    });
+
+    let mut conv_b = ApiConversation::start(host, vec![forkable_slot(model_b)], LoopConfig::default()).unwrap();
+    conv_b.send("Spawn two long subagents and wait");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stopped_sent = false;
+    let mut done = false;
+    while Instant::now() < deadline && !done {
+        if !stopped_sent && started_b.load(Ordering::SeqCst) >= 2 {
+            conv_b.stop();
+            stopped_sent = true;
+        }
+        for ev in conv_b.poll() {
+            if matches!(ev, AgentEvent::TurnDone { .. }) {
+                done = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stopped_sent && done, "parent stop must finish TurnDone cleanly");
+    assert_eq!(active_b.load(Ordering::SeqCst), 0, "all subagent threads must be joined with zero leaks");
+}
+
+#[test]
+fn subagent_high_risk_consent_bubbles_to_parent_for_approve_and_deny() {
+    use craft_anything_ai::subagent::SubagentWaitReport;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let approved_runs = Arc::new(AtomicUsize::new(0));
+    let approved_runs_c = approved_runs.clone();
+    let host = Arc::new(MockHost {
+        tool_catalog: vec![("frida_attach".into(), Toolset::Frida, Effects::EXECUTES_FOREIGN_CODE)],
+        skill_ctx: SkillSelectionContext::default(),
+        spill_dir: None,
+        calls: Mutex::default(),
+        progress: Mutex::default(),
+        handler: Box::new(move |id, input, consent| {
+            if id == "frida_attach" {
+                if !consent {
+                    return Err(ToolError::new(ErrorCode::ConsentRequired, "Attach Frida instrumentation to target process?"));
+                }
+                approved_runs_c.fetch_add(1, Ordering::SeqCst);
+                let tag = input.get("tag").and_then(Value::as_str).unwrap_or("x");
+                return Ok(make_evidence(&format!("ev_frida_{tag}"), "frida_attach", &format!("Attached {tag}"), json!({"attached": tag})));
+            }
+            Ok(ToolOutput::Value(json!({"ok": true})))
+        }),
+    });
+
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let wait_report = Arc::new(Mutex::new(None::<SubagentWaitReport>));
+    let denied_tool_error = Arc::new(Mutex::new(None::<String>));
+
+    let parent_step_c = parent_step.clone();
+    let wait_report_c = wait_report.clone();
+    let denied_err_c = denied_tool_error.clone();
+
+    let model = ForkableModel::new(move |req, _stop| {
+        if !is_subagent_request(req) {
+            match parent_step_c.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(tool_turn(vec![(
+                    "sp1",
+                    "task_spawn",
+                    json!({
+                        "tasks": [
+                            {
+                                "id": "sub_allow",
+                                "name": "allow-case",
+                                "task": "Run dynamic Frida hook (approved case)",
+                                "allowed_toolsets": ["core", "frida"],
+                                "policy": "restricted"
+                            },
+                            {
+                                "id": "sub_deny",
+                                "name": "deny-case",
+                                "task": "Run dynamic Frida hook (denied case)",
+                                "allowed_toolsets": ["core", "frida"],
+                                "policy": "restricted"
+                            }
+                        ]
+                    }),
+                )])),
+                1 => Ok(tool_turn(vec![("w1", "task_wait", json!({}))])),
+                _ => {
+                    for (_, is_err, content) in last_tool_results(req) {
+                        assert!(!is_err);
+                        if let Ok(rep) = serde_json::from_str::<SubagentWaitReport>(&content) {
+                            *wait_report_c.lock().unwrap() = Some(rep);
+                        }
+                    }
+                    Ok(text_turn("Consent bubbling verified."))
+                }
+            }
+        } else if req.system.contains("id: sub_allow") {
+            if req.messages.len() == 1 {
+                Ok(tool_turn(vec![("f1", "frida_attach", json!({"tag": "allow"}))]))
+            } else {
+                let res = last_tool_results(req);
+                assert!(!res[0].1, "approved consent must succeed: {:?}", res[0]);
+                Ok(text_turn("Approved hook succeeded with ev_frida_allow."))
+            }
+        } else {
+            if req.messages.len() == 1 {
+                Ok(tool_turn(vec![("f1", "frida_attach", json!({"tag": "deny"}))]))
+            } else {
+                let res = last_tool_results(req);
+                assert!(res[0].1, "denied consent must return error");
+                *denied_err_c.lock().unwrap() = Some(res[0].2.clone());
+                Ok(text_turn("Hook was denied by user; stopped safely."))
+            }
+        }
+    });
+
+    let mut conv = ApiConversation::start(host, vec![forkable_slot(model)], LoopConfig::default()).unwrap();
+    conv.send("Test consent bubbling");
+    let mut seen_subagent_consents = Vec::new();
+    let _events = drain_until_done(&mut conv, |ev, c| {
+        if let AgentEvent::ConsentNeeded { call_id, subagent_id, .. } = ev {
+            seen_subagent_consents.push((call_id.clone(), subagent_id.clone()));
+            let allow = subagent_id.as_deref() == Some("sub_allow");
+            c.answer_consent(call_id, allow);
+        }
+    });
+
+    assert_eq!(seen_subagent_consents.len(), 2, "both subagents must bubble ConsentNeeded to parent");
+    assert!(seen_subagent_consents.iter().any(|(_, s)| s.as_deref() == Some("sub_allow")));
+    assert!(seen_subagent_consents.iter().any(|(_, s)| s.as_deref() == Some("sub_deny")));
+    assert_eq!(approved_runs.load(Ordering::SeqCst), 1, "only approved subagent may execute with consent=true");
+    let denied_msg = denied_tool_error.lock().unwrap().clone().expect("denied error recorded");
+    assert!(denied_msg.contains("said no") || denied_msg.contains("consent_required"), "{denied_msg}");
+    let rep = wait_report.lock().unwrap().clone().expect("wait report");
+    assert_eq!(rep.evidence_ids, vec!["ev_frida_allow"]);
+}
+
+#[test]
+fn subagent_duplicate_dispatch_circuit_breaker_and_bounded_concurrency() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let host = Arc::new(MockHost {
+        tool_catalog: vec![("android_package_show".into(), Toolset::Android, Effects::READ_ONLY)],
+        skill_ctx: SkillSelectionContext::default(),
+        spill_dir: None,
+        calls: Mutex::default(),
+        progress: Mutex::default(),
+        handler: Box::new(|_, _, _| Ok(ToolOutput::Value(json!({"ok": true})))),
+    });
+
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let third_spawn_result = Arc::new(Mutex::new(None::<(bool, String)>));
+
+    let parent_step_c = parent_step.clone();
+    let active_c = active.clone();
+    let peak_c = peak.clone();
+    let third_c = third_spawn_result.clone();
+
+    let model = ForkableModel::new(move |req, _stop| {
+        if !is_subagent_request(req) {
+            match parent_step_c.fetch_add(1, Ordering::SeqCst) {
+                // Batch of 3 distinct tasks under max_concurrency = 2 to verify bounded concurrency.
+                0 => Ok(tool_turn(vec![(
+                    "b1",
+                    "task_spawn",
+                    json!({
+                        "tasks": [
+                            {"name": "c1", "task": "Inspect APK manifest part 1", "format_hints": ["apk"]},
+                            {"name": "c2", "task": "Inspect APK manifest part 2", "format_hints": ["apk"]},
+                            {"name": "c3", "task": "Inspect APK manifest part 3", "format_hints": ["apk"]}
+                        ]
+                    }),
+                )])),
+                1 => Ok(tool_turn(vec![("w1", "task_wait", json!({}))])),
+                // Now test duplicate dispatch breaker: limit = 2, so 1st & 2nd succeed, 3rd (renamed & whitespace-varied) is rejected.
+                2 => Ok(tool_turn(vec![(
+                    "d1",
+                    "task_spawn",
+                    json!({"tasks": [{"name": "pass-1", "task": "Inspect DEX string table", "target_scope": "app.apk", "format_hints": ["apk"]}]}),
+                )])),
+                3 => Ok(tool_turn(vec![(
+                    "d2",
+                    "task_spawn",
+                    json!({"tasks": [{"name": "pass-2-renamed", "task": "  inspect   dex string table! ", "target_scope": "APP.APK", "format_hints": ["APK"]}]}),
+                )])),
+                4 => Ok(tool_turn(vec![(
+                    "d3",
+                    "task_spawn",
+                    json!({"tasks": [{"name": "pass-3-duplicate", "task": "Inspect DEX string table.", "target_scope": "app.apk", "format_hints": ["apk"]}]}),
+                )])),
+                5 => {
+                    for (id, is_err, content) in last_tool_results(req) {
+                        if id == "d3" {
+                            *third_c.lock().unwrap() = Some((is_err, content));
+                        }
+                    }
+                    Ok(tool_turn(vec![("w2", "task_wait", json!({}))]))
+                }
+                _ => Ok(text_turn("Done.")),
+            }
+        } else {
+            let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_c.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            active_c.fetch_sub(1, Ordering::SeqCst);
+            Ok(text_turn("Subtask done."))
+        }
+    });
+
+    let cfg = LoopConfig { subagent_max_concurrency: 2, subagent_duplicate_limit: 2, ..LoopConfig::default() };
+    let mut conv = ApiConversation::start(host, vec![forkable_slot(model)], cfg).unwrap();
+    conv.send("Test bounded concurrency and duplicate dispatch circuit breaker");
+    let _events = drain_until_done(&mut conv, |_, _| {});
+
+    assert!(peak.load(Ordering::SeqCst) <= 2, "peak concurrency {} exceeded max_concurrency 2", peak.load(Ordering::SeqCst));
+    assert!(peak.load(Ordering::SeqCst) >= 1, "subagents must have run");
+    let (is_err, content) = third_spawn_result.lock().unwrap().clone().expect("3rd spawn result captured");
+    assert!(is_err, "3rd equivalent dispatch must be rejected by circuit breaker: {content}");
+    assert!(content.contains("duplicate_dispatch"), "expected duplicate_dispatch diagnostic, got: {content}");
+}

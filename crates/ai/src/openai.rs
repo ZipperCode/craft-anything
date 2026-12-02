@@ -420,6 +420,10 @@ impl ChatModel for OpenAi {
         let server = crate::window::Server { base: &self.base_url, model: &self.model };
         crate::window::read_from_server(&server, &self.headers(), self.on_this_network)
     }
+
+    fn fork(&self) -> Option<Box<dyn ChatModel>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 impl OpenAi {

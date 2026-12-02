@@ -313,12 +313,19 @@ pub enum Delta {
 pub struct Stop {
     stopped: Arc<AtomicBool>,
     tool: Option<craft_anything_engine::CancelToken>,
+    parent_cancel: Option<craft_anything_engine::CancelToken>,
+    parent_stopped: Option<Arc<AtomicBool>>,
 }
 
 impl Stop {
     /// Link discovery to cancellation of the engine tool that owns it.
     pub fn for_tool(cancel: craft_anything_engine::CancelToken) -> Self {
         Self { tool: Some(cancel), ..Default::default() }
+    }
+
+    /// Create a child stop token linked to its own cancel token plus its parent's cancel and stop tokens.
+    pub fn with_cancel_and_parent(cancel: craft_anything_engine::CancelToken, parent_cancel: craft_anything_engine::CancelToken, parent_stop: Stop) -> Self {
+        Self { stopped: Arc::new(AtomicBool::new(false)), tool: Some(cancel), parent_cancel: Some(parent_cancel), parent_stopped: Some(parent_stop.stopped) }
     }
 
     /// Request cancellation for every clone sharing this conversation's stop flag.
@@ -331,9 +338,12 @@ impl Stop {
         self.stopped.store(false, Ordering::SeqCst);
     }
 
-    /// Whether the conversation or its owning engine tool has requested cancellation.
+    /// Whether the conversation, its owning engine tool, or its parent has requested cancellation.
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst) || self.tool.as_ref().is_some_and(|c| c.is_cancelled())
+        self.stopped.load(Ordering::SeqCst)
+            || self.tool.as_ref().is_some_and(|c| c.is_cancelled())
+            || self.parent_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+            || self.parent_stopped.as_ref().is_some_and(|s| s.load(Ordering::SeqCst))
     }
 
     pub fn check(&self) -> Result<(), ToolError> {
@@ -349,6 +359,11 @@ pub trait ChatModel: Send {
     /// The context window its server says it has loaded, when it says one (see [`crate::window`]).
     /// Asked on the agent's worker, never on the UI thread.
     fn context_window(&self) -> Option<crate::window::Window> {
+        None
+    }
+    /// Fork an independent handle to this backend for parallel subagent execution.
+    /// Returns `None` when a model implementation does not support concurrent cloning.
+    fn fork(&self) -> Option<Box<dyn ChatModel>> {
         None
     }
 }

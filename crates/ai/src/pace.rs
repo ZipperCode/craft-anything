@@ -62,6 +62,10 @@ impl ChatModel for Paced {
     fn context_window(&self) -> Option<crate::window::Window> {
         self.inner.context_window()
     }
+
+    fn fork(&self) -> Option<Box<dyn ChatModel>> {
+        self.inner.fork().map(|inner| Box::new(Paced { inner, backend: self.backend.clone(), gap: self.gap }) as Box<dyn ChatModel>)
+    }
 }
 
 #[cfg(test)]

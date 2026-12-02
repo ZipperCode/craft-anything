@@ -12,6 +12,9 @@ use crate::prompt;
 use crate::protocol_leak;
 use crate::receipt::{self, DeliveryReceipt, WorkflowProgressSnapshot};
 use crate::skills::{self, SkillDoc, SkillSelectionContext};
+use crate::subagent::{
+    self, SubagentLaunchEnv, SubagentManager, SubagentManagerConfig, SubagentRuntimeContext, TASK_CANCEL_TOOL, TASK_SPAWN_TOOL, TASK_WAIT_TOOL,
+};
 use crate::{AgentEvent, Conversation, PromptKind, PromptResponse, TurnFailure};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Consent, Effects, Engine, Registry, ToolOutput, Toolset};
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -61,7 +64,7 @@ pub fn is_high_risk_tool(id: &str, effects: Effects) -> bool {
 /// Returns true when running a tool may have produced external/persistent side effects, meaning
 /// subsequent transient model errors MUST NOT be blindly retried.
 fn tool_may_have_side_effects(id: &str, effects: Effects) -> bool {
-    if matches!(id, "list_toolsets" | "enable_toolset" | READ_TOOL_ARTIFACT_NAME) {
+    if matches!(id, "list_toolsets" | "enable_toolset" | READ_TOOL_ARTIFACT_NAME | TASK_WAIT_TOOL | TASK_CANCEL_TOOL) {
         return false;
     }
     let mutating = Effects::MUTATES_TARGET
@@ -522,14 +525,14 @@ fn error_text(e: &ToolError) -> String {
 }
 
 /// Consent waiters shared between the worker and the UI-facing handle.
-type Waiters = Arc<Mutex<HashMap<String, Sender<Answer>>>>;
+pub(crate) type Waiters = Arc<Mutex<HashMap<String, Sender<Answer>>>>;
 /// Structured interactive prompt waiters shared between the worker and the caller handle.
-type PromptWaiters = Arc<Mutex<HashMap<String, Sender<PromptResponse>>>>;
+pub(crate) type PromptWaiters = Arc<Mutex<HashMap<String, Sender<PromptResponse>>>>;
 /// Mid-run steering queue shared between the caller handle and the running worker loop.
 type SteeringQueue = Arc<Mutex<VecDeque<String>>>;
 
 /// A consent answer: allowed, or refused, with why when nobody was asked (`None`: the person said no).
-type Answer = Result<(), Option<String>>;
+pub(crate) type Answer = Result<(), Option<String>>;
 /// One model with its display name (a link in a fallback chain).
 pub struct ModelSlot {
     pub name: String,
@@ -542,6 +545,32 @@ pub struct ModelSlot {
     pub context_tokens: u64,
     /// Which tools a builder on it is offered (see [`offers_lean`]).
     pub tools: ToolList,
+}
+
+impl ModelSlot {
+    /// Fork an independent slot backed by a cloned model handle for a concurrent subagent.
+    pub(crate) fn fork_for_subagent(&self, max_turns: u32, context_tokens: u64) -> Option<ModelSlot> {
+        let model = self.model.fork()?;
+        Some(ModelSlot {
+            name: self.name.clone(),
+            model,
+            local: self.local,
+            effort: self.effort,
+            max_turns: max_turns.max(1),
+            context_tokens: if context_tokens == 0 { self.context_tokens } else { context_tokens },
+            tools: self.tools,
+        })
+    }
+}
+
+/// Terminal outcome produced by running an isolated child [`AgentLoop`].
+pub(crate) struct SubagentRunOutcome {
+    pub final_text: String,
+    pub error: Option<String>,
+    pub cancelled: bool,
+    pub turns_used: u32,
+    pub tool_calls: u32,
+    pub evidence_ids: Vec<String>,
 }
 
 /// Settings for one conversation.
@@ -585,6 +614,10 @@ pub struct LoopConfig {
     pub spill_dir: Option<PathBuf>,
     /// Optional override for the custom skill config directory (falls back to host config dir).
     pub skill_config_dir: Option<PathBuf>,
+    /// Upper bound on concurrently executing subagents spawned from this conversation.
+    pub subagent_max_concurrency: usize,
+    /// Duplicate-dispatch circuit breaker threshold for equivalent normalized subtasks.
+    pub subagent_duplicate_limit: usize,
 }
 
 impl Default for LoopConfig {
@@ -607,6 +640,8 @@ impl Default for LoopConfig {
             repeat_failure_limit: DEFAULT_REPEAT_FAILURE_LIMIT,
             spill_dir: None,
             skill_config_dir: None,
+            subagent_max_concurrency: subagent::DEFAULT_MAX_CONCURRENCY,
+            subagent_duplicate_limit: subagent::DEFAULT_DUPLICATE_DISPATCH_LIMIT,
         }
     }
 }
@@ -744,6 +779,10 @@ pub struct AgentLoop {
     /// What each backend's server said its window is when asked ahead of time, by chain position:
     /// how many times it was asked and the window it named (see [`AgentLoop::ask_window`]).
     read_windows: BTreeMap<usize, (u8, Option<u64>)>,
+    /// In-process parallel subagent orchestrator (shared with [`ApiConversation`] for stop propagation).
+    subagents: Arc<SubagentManager>,
+    /// Present only inside a child subagent loop; bridges progress and consent to the parent.
+    subagent_ctx: Option<SubagentRuntimeContext>,
 }
 
 /// How many times a server is asked for its window: before the backend's first turn, and once
@@ -771,6 +810,42 @@ pub(crate) fn context_budget_from(configured: u64, refused: Option<u64>, read: O
 
 impl AgentLoop {
     fn emit(&self, e: AgentEvent) {
+        if let Some(ctx) = &self.subagent_ctx {
+            match e {
+                AgentEvent::TextDelta { text } => {
+                    ctx.final_text.lock().unwrap_or_else(PoisonError::into_inner).push_str(&text);
+                }
+                AgentEvent::Status { text } => {
+                    ctx.record_progress(text, None);
+                }
+                AgentEvent::ToolStarted { tool, .. } => {
+                    ctx.record_progress(format!("Running {tool}"), Some(tool));
+                }
+                AgentEvent::ToolFinished { tool, ok, summary, evidence_id, .. } => {
+                    ctx.tool_calls.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ev) = &evidence_id {
+                        ctx.record_evidence(ev);
+                    }
+                    ctx.record_text_evidence(&summary);
+                    ctx.record_progress(format!("{} {tool}: {summary}", if ok { "Finished" } else { "Failed" }), Some(tool));
+                }
+                AgentEvent::ConsentNeeded { .. } | AgentEvent::InteractivePrompt { .. } => {
+                    let _ = ctx.parent_events.send(e);
+                }
+                AgentEvent::Error { message, .. } => {
+                    *ctx.last_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(message.clone());
+                    ctx.record_progress(format!("Error: {message}"), None);
+                }
+                AgentEvent::Output { .. }
+                | AgentEvent::Raw { .. }
+                | AgentEvent::DeliveryReceipt { .. }
+                | AgentEvent::TurnDone { .. }
+                | AgentEvent::SubagentStarted { .. }
+                | AgentEvent::SubagentProgress { .. }
+                | AgentEvent::SubagentFinished { .. } => {}
+            }
+            return;
+        }
         let _ = self.events.send(e);
     }
 
@@ -780,9 +855,19 @@ impl AgentLoop {
         self.cfg.lean_for_local && self.chain.get(self.current).is_some_and(|s| offers_lean(s.tools, s.local, self.context_budget()))
     }
 
+    /// Whether the parent conversation can spawn parallel subagents (non-lean root agent on a
+    /// forkable backend).
+    fn can_spawn_subagents(&self) -> bool {
+        self.subagent_ctx.is_none() && !self.lean() && self.chain.iter().any(|s| s.model.fork().is_some())
+    }
+
     /// Select target-aware skills and auto-enable their domain toolsets from current session
     /// targets, workflows, evidence, and user intent.
     fn apply_target_aware_skills(&mut self, user_intent: &str) {
+        if self.subagent_ctx.is_some() {
+            // Subagents keep the exact routed skills and toolsets assigned at spawn time.
+            return;
+        }
         let lean = self.lean();
         let config_dir = self.cfg.skill_config_dir.clone().or_else(|| self.host.config_dir());
         let catalog = skills::load_skill_catalog(config_dir.as_deref());
@@ -834,6 +919,8 @@ impl AgentLoop {
         let wf_summary = if lean { None } else { self.host.workflow_summary() };
         let ev_summary = if lean { None } else { self.host.evidence_summary() };
         let skills_slice: &[SkillDoc] = if lean { &[] } else { &self.selected_skills };
+        let sub_note = self.subagent_ctx.as_ref().map(|c| prompt::SubagentPromptNote { id: &c.id, name: &c.name, policy: c.policy.as_str() });
+        let subagents = self.can_spawn_subagents();
         self.system = Some(prompt::build_system_prompt(&prompt::PromptContext {
             beginner: self.cfg.beginner,
             clean_room: self.host.clean_room(),
@@ -843,6 +930,8 @@ impl AgentLoop {
             investigation: &inv,
             workflow_summary: wf_summary.as_deref(),
             evidence_summary: ev_summary.as_deref(),
+            subagents,
+            subagent: sub_note,
         }));
         self.system_lean = lean;
         if self.cfg.lean_for_local
@@ -883,6 +972,9 @@ impl AgentLoop {
                 }),
             });
         }
+        if self.can_spawn_subagents() {
+            tools.extend(subagent::meta_tool_defs());
+        }
         crate::anthropic::sorted(tools)
     }
 
@@ -907,9 +999,15 @@ impl AgentLoop {
     /// A retry has no new user message: keep completed tool calls and their results, then
     /// continue the failed model request using the same history.
     fn handle_turn(&mut self, text: Option<&str>) {
-        self.stop.reset();
-        let cancel = CancelToken::default();
-        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel.clone();
+        let _ = self.handle_turn_inner(text, true);
+    }
+
+    fn handle_turn_inner(&mut self, text: Option<&str>, reset_stop: bool) -> (u32, bool) {
+        if reset_stop {
+            self.stop.reset();
+            let cancel = CancelToken::default();
+            *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel;
+        }
         if self.cfg.detach_workspace_investigation {
             self.host.detach_workspace_investigation();
         }
@@ -1173,7 +1271,7 @@ impl AgentLoop {
                     }
 
                     // 3. Controlled workflow auto-advance with high-risk hard blocking and bounded blocker recovery.
-                    if !self.touched_workflows.is_empty() && !self.stop.is_stopped() {
+                    if self.subagent_ctx.is_none() && !self.touched_workflows.is_empty() && !self.stop.is_stopped() {
                         let progress = self.host.workflow_progress(&self.touched_workflows);
                         if progress.has_remaining() {
                             // Hard-block any actionable step whose tool has high-risk effects or delivery gate.
@@ -1274,21 +1372,26 @@ impl AgentLoop {
                 }
             }
         }
-        self.save_transcript();
-        if !aborted_or_failed && !self.stop.is_stopped() {
-            let receipt = self.host.reconcile_delivery_receipt(&self.touched_workflows);
-            self.host.journal("delivery_receipt", serde_json::to_value(&receipt).unwrap_or_else(|_| json!({"summary": receipt.summary})));
-            self.emit(AgentEvent::DeliveryReceipt { receipt });
+        if self.subagent_ctx.is_none() {
+            // Ensure no background subagent thread leaks past turn completion or cancellation.
+            self.subagents.cancel_and_join_all();
+            self.save_transcript();
+            if !aborted_or_failed && !self.stop.is_stopped() {
+                let receipt = self.host.reconcile_delivery_receipt(&self.touched_workflows);
+                self.host.journal("delivery_receipt", serde_json::to_value(&receipt).unwrap_or_else(|_| json!({"summary": receipt.summary})));
+                self.emit(AgentEvent::DeliveryReceipt { receipt });
+            }
+            let backend = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
+            self.emit(AgentEvent::TurnDone {
+                backend,
+                input_tokens: msg_usage.input_tokens.saturating_add(msg_usage.cache_read_tokens).saturating_add(msg_usage.cache_write_tokens),
+                output_tokens: msg_usage.output_tokens,
+                tokens_unknown: false,
+                cost_usd: msg_cost,
+                cost_is_estimate: false,
+            });
         }
-        let backend = self.chain.get(self.current).map(|s| s.name.clone()).unwrap_or_default();
-        self.emit(AgentEvent::TurnDone {
-            backend,
-            input_tokens: msg_usage.input_tokens.saturating_add(msg_usage.cache_read_tokens).saturating_add(msg_usage.cache_write_tokens),
-            output_tokens: msg_usage.output_tokens,
-            tokens_unknown: false,
-            cost_usd: msg_cost,
-            cost_is_estimate: false,
-        });
+        (turns, aborted_or_failed)
     }
     /// Pair retained calls left unexecuted by a stop reason before reusing the history.
     fn record_unrun_tools(&mut self, uses: &[(String, String, Value)]) {
@@ -1629,6 +1732,19 @@ impl AgentLoop {
             let e = ToolError::invalid("INVALID_JSON: the tool input wasn't valid JSON (it may have been cut off). Send the call again with complete input.");
             return (error_text(&e), false, e.message, None);
         }
+        if let Some(sub) = &self.subagent_ctx
+            && subagent::is_forbidden_for_subagent(name)
+        {
+            let e = ToolError::new(
+                ErrorCode::NoPermission,
+                format!(
+                    "Subagent `{}` is forbidden from calling `{name}`: terminal workflow sign-off, waivers, delivery approval, protected artifact cleanup, and recursive task spawning (depth > 0) are reserved for the parent agent.",
+                    sub.id
+                ),
+            )
+            .with_remediation("Report findings, evidence IDs, and remaining acceptance criteria in your final structured handoff instead.");
+            return (error_text(&e), false, e.message, None);
+        }
         match name {
             "list_toolsets" => {
                 let list: Vec<Value> = self
@@ -1666,6 +1782,87 @@ impl AgentLoop {
                     }
                     Err(e) => (error_text(&e), false, e.message.clone(), None),
                 };
+            }
+            TASK_SPAWN_TOOL => {
+                let specs = match subagent::parse_spawn_input(&input) {
+                    Ok(s) => s,
+                    Err(e) => return (error_text(&e), false, e.message, None),
+                };
+                let parent_cancel = self.cancel.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let env = SubagentLaunchEnv {
+                    host: self.host.clone(),
+                    chain: &self.chain,
+                    base_cfg: &self.cfg,
+                    parent_events: self.events.clone(),
+                    waiters: self.waiters.clone(),
+                    prompt_waiters: self.prompt_waiters.clone(),
+                    parent_stop: self.stop.clone(),
+                    parent_cancel,
+                };
+                return match self.subagents.spawn_batch(specs, env) {
+                    Ok(report) => {
+                        self.host.journal("subagent_spawn", serde_json::to_value(&report).unwrap_or_else(|_| json!({})));
+                        let text = serde_json::to_string(&report).unwrap_or_default();
+                        if report.spawned.is_empty() {
+                            let reason = report.rejected.iter().map(|r| format!("{} ({}): {}", r.name, r.code, r.reason)).collect::<Vec<_>>().join("; ");
+                            let e = ToolError::new(ErrorCode::OverLimit, format!("All subagent spawns rejected: {reason}"))
+                                .with_details(serde_json::to_value(&report).unwrap_or_else(|_| json!({})));
+                            (error_text(&e), false, e.message, None)
+                        } else {
+                            let ids: Vec<&str> = report.spawned.iter().map(|s| s.id.as_str()).collect();
+                            let summary = if report.rejected.is_empty() {
+                                format!("Spawned {} subagent(s): {}", report.spawned.len(), ids.join(", "))
+                            } else {
+                                format!("Spawned {} subagent(s) ({}), rejected {}", report.spawned.len(), ids.join(", "), report.rejected.len())
+                            };
+                            (text, true, summary, None)
+                        }
+                    }
+                    Err(e) => (error_text(&e), false, e.message, None),
+                };
+            }
+            TASK_WAIT_TOOL => {
+                let task_ids: Vec<String> = input
+                    .get("task_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
+                    .unwrap_or_default();
+                let timeout = input.get("timeout_ms").and_then(Value::as_u64).filter(|ms| *ms > 0).map(Duration::from_millis);
+                let parent_cancel = self.cancel.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                return match self.subagents.wait(&task_ids, timeout, &self.stop, &parent_cancel) {
+                    Ok(report) => {
+                        self.host.journal(
+                            "subagent_wait",
+                            json!({
+                                "completed": report.handoffs.len(),
+                                "pending": report.pending_ids.len(),
+                                "evidence_ids": report.evidence_ids,
+                                "timed_out": report.timed_out,
+                            }),
+                        );
+                        let text = serde_json::to_string(&report).unwrap_or_default();
+                        let summary = if report.timed_out {
+                            format!("Collected {} handoff(s); {} still pending", report.handoffs.len(), report.pending_ids.len())
+                        } else {
+                            format!("Collected {} handoff(s) ({} evidence id(s))", report.handoffs.len(), report.evidence_ids.len())
+                        };
+                        (text, true, summary, None)
+                    }
+                    Err(e) => (error_text(&e), false, e.message, None),
+                };
+            }
+            TASK_CANCEL_TOOL => {
+                let task_ids: Vec<String> = input
+                    .get("task_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
+                    .unwrap_or_default();
+                let all = input.get("all").and_then(Value::as_bool).unwrap_or(false);
+                let report = self.subagents.cancel_tasks(&task_ids, all);
+                self.host.journal("subagent_cancel", serde_json::to_value(&report).unwrap_or_else(|_| json!({})));
+                let text = serde_json::to_string(&report).unwrap_or_default();
+                let summary = format!("Cancelled {} subagent(s)", report.cancelled.len());
+                return (text, true, summary, None);
             }
             _ => {}
         }
@@ -1743,6 +1940,12 @@ impl AgentLoop {
                 if spilled {
                     self.spills_created = self.spills_created.saturating_add(1);
                 }
+                if let Some(sub) = &self.subagent_ctx {
+                    if let Some(id) = &ev {
+                        sub.record_evidence(id);
+                    }
+                    sub.record_text_evidence(&text);
+                }
                 (text, true, summary, ev)
             }
             Err(e) => {
@@ -1757,20 +1960,24 @@ impl AgentLoop {
 
     /// Ask the UI and wait (this worker thread only) for the answer; `None` when stopped.
     fn ask_consent(&mut self, call_id: &str, tool: &str, explanation: &str) -> Option<Answer> {
+        let (wait_key, subagent_id, title, body) = match &self.subagent_ctx {
+            Some(sub) => (
+                sub.namespace_id(call_id),
+                Some(sub.id.clone()),
+                format!("[subagent:{}] {}", sub.name, self.host.title(tool)),
+                format!("[subagent:{}] {explanation}", sub.id),
+            ),
+            None => (call_id.to_string(), None, self.host.title(tool), explanation.to_string()),
+        };
         let (tx, rx) = std::sync::mpsc::channel();
-        self.waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(call_id.to_string(), tx);
-        self.emit(AgentEvent::ConsentNeeded {
-            call_id: call_id.to_string(),
-            tool: tool.to_string(),
-            title: self.host.title(tool),
-            explanation: explanation.to_string(),
-        });
-        self.host.journal("consent", json!({"tool": tool, "call_id": call_id, "state": "asked"}));
+        self.waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(wait_key.clone(), tx);
+        self.emit(AgentEvent::ConsentNeeded { call_id: wait_key.clone(), tool: tool.to_string(), title, explanation: body, subagent_id: subagent_id.clone() });
+        self.host.journal("consent", json!({"tool": tool, "call_id": wait_key, "subagent_id": subagent_id, "state": "asked"}));
         let answer = wait_answer(&rx, &self.stop);
-        self.waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(call_id);
+        self.waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&wait_key);
         self.host.journal(
             "consent",
-            json!({"tool": tool, "call_id": call_id, "state": match answer { Some(Ok(())) => "allowed", Some(Err(None)) => "declined", Some(Err(Some(_))) => "refused", None => "stopped" }}),
+            json!({"tool": tool, "call_id": wait_key, "subagent_id": subagent_id, "state": match answer { Some(Ok(())) => "allowed", Some(Err(None)) => "declined", Some(Err(Some(_))) => "refused", None => "stopped" }}),
         );
         answer
     }
@@ -1785,23 +1992,102 @@ impl AgentLoop {
         default_option: Option<String>,
     ) -> Option<PromptResponse> {
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let request_id = format!("prompt_{seq}");
+        let local_id = format!("prompt_{seq}");
+        let (request_id, subagent_id, full_title, full_msg) = match &self.subagent_ctx {
+            Some(sub) => {
+                (sub.namespace_id(&local_id), Some(sub.id.clone()), format!("[subagent:{}] {title}", sub.name), format!("[subagent:{}] {message}", sub.id))
+            }
+            None => (local_id, None, title.to_string(), message.to_string()),
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(request_id.clone(), tx);
         self.emit(AgentEvent::InteractivePrompt {
             request_id: request_id.clone(),
             kind,
-            title: title.to_string(),
-            message: message.to_string(),
+            title: full_title.clone(),
+            message: full_msg,
             options,
             default_option,
+            subagent_id: subagent_id.clone(),
         });
-        self.host.journal("interactive_prompt", json!({"request_id": request_id, "kind": kind, "title": title, "state": "asked"}));
+        self.host
+            .journal("interactive_prompt", json!({"request_id": request_id, "subagent_id": subagent_id, "kind": kind, "title": full_title, "state": "asked"}));
         let answer = wait_prompt_response(&rx, &self.stop);
         self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&request_id);
-        self.host.journal("interactive_prompt", json!({"request_id": request_id, "approved": answer.as_ref().map(|a| a.approved)}));
+        self.host.journal("interactive_prompt", json!({"request_id": request_id, "subagent_id": subagent_id, "approved": answer.as_ref().map(|a| a.approved)}));
         answer
     }
+}
+
+/// Execute an isolated child [`AgentLoop`] to completion on a subagent worker thread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_subagent_loop(
+    host: Arc<dyn ToolHost>,
+    chain: Vec<ModelSlot>,
+    cfg: LoopConfig,
+    enabled: BTreeSet<Toolset>,
+    selected_skills: Vec<SkillDoc>,
+    runtime_ctx: SubagentRuntimeContext,
+    waiters: Waiters,
+    prompt_waiters: PromptWaiters,
+    stop: Stop,
+    cancel: CancelToken,
+    prompt_text: &str,
+) -> SubagentRunOutcome {
+    let (dummy_tx, _dummy_rx) = std::sync::mpsc::channel();
+    let spill_root = cfg.spill_dir.clone().or_else(|| host.spill_dir()).unwrap_or_else(default_spill_root);
+    let selected_skill_ids = selected_skills.iter().map(|s| s.id.clone()).collect();
+    let observed_evidence = runtime_ctx.observed_evidence.clone();
+    let tool_calls = runtime_ctx.tool_calls.clone();
+    let last_error = runtime_ctx.last_error.clone();
+    let final_text = runtime_ctx.final_text.clone();
+
+    let mut child = AgentLoop {
+        host,
+        chain,
+        current: 0,
+        history: Vec::new(),
+        system: None,
+        system_lean: false,
+        selected_skills,
+        selected_skill_ids,
+        last_user_intent: String::new(),
+        enabled,
+        cfg,
+        events: dummy_tx,
+        waiters,
+        prompt_waiters,
+        steering: Arc::default(),
+        stop: stop.clone(),
+        cancel: Arc::new(Mutex::new(cancel.clone())),
+        meter: Meter::default(),
+        last_input: 0,
+        last_history_estimate: 0,
+        failure: Arc::default(),
+        failed_builds: 0,
+        spills: context::SpillStore::new(spill_root),
+        spills_created: 0,
+        touched_workflows: BTreeSet::new(),
+        turn_had_side_effects: false,
+        auto_advancing: false,
+        prompt_seq: AtomicU64::new(0),
+        server_windows: BTreeMap::new(),
+        read_windows: BTreeMap::new(),
+        subagents: Arc::new(SubagentManager::default()),
+        subagent_ctx: Some(runtime_ctx),
+    };
+
+    let (turns_used, _aborted) = child.handle_turn_inner(Some(prompt_text), false);
+    let mut text = final_text.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if text.trim().is_empty()
+        && let Some(last_assistant) = child.history.iter().rev().find(|m| m.role == Speaker::Assistant)
+    {
+        text = last_assistant.text();
+    }
+    let err = last_error.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let cancelled = stop.is_stopped() || cancel.is_cancelled();
+    let evidence_ids = observed_evidence.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    SubagentRunOutcome { final_text: text, error: err, cancelled, turns_used, tool_calls: tool_calls.load(Ordering::Relaxed), evidence_ids }
 }
 
 struct ToolBatchOutcome {
@@ -1814,7 +2100,7 @@ struct ToolBatchOutcome {
 
 fn wait_prompt_response(rx: &Receiver<PromptResponse>, stop: &Stop) -> Option<PromptResponse> {
     loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(a) => return Some(a),
             Err(RecvTimeoutError::Timeout) if !stop.is_stopped() => {}
             _ => return None,
@@ -1831,7 +2117,7 @@ fn default_spill_root() -> PathBuf {
 
 fn wait_answer(rx: &Receiver<Answer>, stop: &Stop) -> Option<Answer> {
     loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(a) => return Some(a),
             Err(RecvTimeoutError::Timeout) if !stop.is_stopped() => {}
             _ => return None,
@@ -1852,6 +2138,7 @@ pub struct ApiConversation {
     queued: Vec<AgentEvent>,
     resumed: bool,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    subagents: Arc<SubagentManager>,
 }
 
 impl ApiConversation {
@@ -1873,6 +2160,11 @@ impl ApiConversation {
         let prompt_waiters: PromptWaiters = Arc::default();
         let steering: SteeringQueue = Arc::default();
         let failure: Arc<Mutex<Option<TurnFailure>>> = Arc::default();
+        let subagents = Arc::new(SubagentManager::new(SubagentManagerConfig {
+            max_concurrency: cfg.subagent_max_concurrency,
+            duplicate_dispatch_limit: cfg.subagent_duplicate_limit,
+            ..Default::default()
+        }));
         // A kept conversation continues where it stopped, in the mode it ran in.
         let history = cfg.transcript.as_deref().and_then(|p| context::load(p, cfg.deep)).unwrap_or_default();
         let resumed = !history.is_empty();
@@ -1908,6 +2200,8 @@ impl ApiConversation {
             prompt_seq: AtomicU64::new(0),
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
+            subagents: subagents.clone(),
+            subagent_ctx: None,
         };
         let busy2 = busy.clone();
         std::thread::Builder::new()
@@ -1916,6 +2210,7 @@ impl ApiConversation {
                 while let Ok(text) = wrx.recv() {
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.handle_turn(text.as_deref())));
                     if r.is_err() {
+                        agent.subagents.cancel_and_join_all();
                         let _ = etx.send(AgentEvent::Error {
                             message: "The assistant hit a bug and stopped safely.".into(),
                             remediation: Some("Start a new chat.".into()),
@@ -1924,9 +2219,23 @@ impl ApiConversation {
                     }
                     busy2.store(false, Ordering::SeqCst);
                 }
+                agent.subagents.cancel_and_join_all();
             })
             .map_err(|e| ToolError::internal(format!("couldn't start the AI worker: {e}")))?;
-        Ok(ApiConversation { to_worker: wtx, events: erx, busy, stop, cancel, waiters, prompt_waiters, steering, queued: Vec::new(), resumed, failure })
+        Ok(ApiConversation {
+            to_worker: wtx,
+            events: erx,
+            busy,
+            stop,
+            cancel,
+            waiters,
+            prompt_waiters,
+            steering,
+            queued: Vec::new(),
+            resumed,
+            failure,
+            subagents,
+        })
     }
 
     /// It continues a conversation kept in its transcript file.
@@ -2000,10 +2309,19 @@ impl Conversation for ApiConversation {
     fn stop(&mut self) {
         self.stop.stop();
         self.cancel.lock().unwrap_or_else(PoisonError::into_inner).cancel();
+        self.subagents.cancel_all();
     }
 
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ApiConversation {
+    fn drop(&mut self) {
+        self.stop.stop();
+        self.cancel.lock().unwrap_or_else(PoisonError::into_inner).cancel();
+        self.subagents.cancel_all();
     }
 }
 
@@ -2644,6 +2962,8 @@ pub(crate) mod tests {
             prompt_seq: AtomicU64::new(0),
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
+            subagents: Arc::new(SubagentManager::default()),
+            subagent_ctx: None,
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
 
@@ -2714,6 +3034,8 @@ pub(crate) mod tests {
             prompt_seq: AtomicU64::new(0),
             server_windows: BTreeMap::new(),
             read_windows: BTreeMap::new(),
+            subagents: Arc::new(SubagentManager::default()),
+            subagent_ctx: None,
         };
         agent.fit_system();
         assert!(!agent.system_lean, "a 100k budget gets every tool");
