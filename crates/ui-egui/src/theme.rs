@@ -266,6 +266,9 @@ pub fn install_fonts(ctx: &egui::Context) {
             bold_fallbacks.push(name);
         }
     }
+    if CRAFT_FONTS.is_empty() {
+        install_system_cjk_fallbacks(&mut fonts, &mut fallbacks, &mut bold_fallbacks);
+    }
     // Sans first: a mincho/serif fallback makes Japanese and Chinese UI text look like prose.
     let fallbacks = sans_first(fallbacks);
     let bold_fallbacks = sans_first(bold_fallbacks);
@@ -281,6 +284,73 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct SystemCjkFonts {
+    regular: Option<Arc<FontData>>,
+    bold: Option<Arc<FontData>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static SYSTEM_CJK_FONTS: std::sync::LazyLock<SystemCjkFonts> = std::sync::LazyLock::new(|| {
+    #[cfg(target_os = "macos")]
+    const REGULAR_CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    const BOLD_CANDIDATES: &[&str] = &["/System/Library/Fonts/STHeiti Medium.ttc"];
+    #[cfg(target_os = "windows")]
+    const REGULAR_CANDIDATES: &[&str] = &[r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"];
+    #[cfg(target_os = "windows")]
+    const BOLD_CANDIDATES: &[&str] = &[r"C:\Windows\Fonts\msyhbd.ttc"];
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    const REGULAR_CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+    ];
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    const BOLD_CANDIDATES: &[&str] = &["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"];
+
+    let read_first = |paths: &[&str]| -> Option<Arc<FontData>> {
+        for path in paths {
+            if let Ok(bytes) = std::fs::read(path)
+                && !bytes.is_empty()
+            {
+                return Some(Arc::new(FontData::from_owned(bytes)));
+            }
+        }
+        None
+    };
+    SystemCjkFonts { regular: read_first(REGULAR_CANDIDATES), bold: read_first(BOLD_CANDIDATES) }
+});
+
+fn install_system_cjk_fallbacks(fonts: &mut FontDefinitions, fallbacks: &mut Vec<String>, bold_fallbacks: &mut Vec<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let SystemCjkFonts { regular, bold } = &*SYSTEM_CJK_FONTS;
+        if let Some(data) = regular {
+            let name = "system:cjk-sans:regular".to_owned();
+            fonts.font_data.insert(name.clone(), Arc::clone(data));
+            fallbacks.push(name);
+        }
+        if let Some(data) = bold {
+            let name = "system:cjk-sans:bold".to_owned();
+            fonts.font_data.insert(name.clone(), Arc::clone(data));
+            bold_fallbacks.push(name);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (fonts, fallbacks, bold_fallbacks);
+    }
+}
+
 /// The medium and semibold families: Figtree's own weight first, then the app's own faces, then a
 /// script's bold face from craft-fonts where it has one, then the craft-fonts regular faces.
 /// Without the bold fallback a heading in Japanese or Chinese fell back to that script's regular
@@ -288,7 +358,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 /// bold ones because the Japanese and Chinese faces also carry Cyrillic and Greek, at full width:
 /// ahead of egui's own face, a Russian label came out half as wide again.
 fn weighted_families(base: &[String], bold: &[String]) -> Vec<(FontFamily, Vec<String>)> {
-    let (craft, own): (Vec<&String>, Vec<&String>) = base.iter().partition(|n| n.starts_with("craft:"));
+    let (craft, own): (Vec<&String>, Vec<&String>) = base.iter().partition(|n| n.starts_with("craft:") || n.starts_with("system:"));
     [("medium", "Figtree-Medium"), ("semibold", "Figtree-SemiBold")]
         .into_iter()
         .map(|(fam, primary)| {
@@ -937,6 +1007,17 @@ mod tests {
                 }
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, text)), "{script} ({text}) shows as boxes in {font:?}");
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_cjk_fallback_renders_chinese_without_craft_fonts() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for font in [FontId::proportional(14.0), FontId::monospace(14.0), medium(14.0), semibold(14.0)] {
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "逆向工作台：证据、审批与会话")), "Chinese glyphs missing in {font:?}");
         }
     }
 
