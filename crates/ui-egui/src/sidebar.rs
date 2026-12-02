@@ -55,8 +55,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         if row(ui, "plus", "New project", None, home).clicked() {
             app.state.screen = Screen::Home;
         }
-        // Advanced mode's workbench sits beside the projects, so builds stay in sight.
-        if !app.beginner() && row(ui, "microscope", "Workbench", None, false).clicked() {
+        // Reverse-engineering workbench sits beside Home/Rebuild and projects in every mode.
+        let wb = app.state.screen == Screen::Workbench;
+        if row(ui, "microscope", "Workbench", None, wb).clicked() {
             app.state.screen = Screen::Workbench;
             app.ensure_rail_loaded();
         }

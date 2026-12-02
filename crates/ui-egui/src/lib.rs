@@ -25,6 +25,7 @@ mod icon_data;
 pub mod icons;
 pub mod jobs;
 pub mod just_ask;
+pub mod knowledge_ui;
 pub mod make;
 pub mod manage;
 #[cfg(target_os = "macos")]
@@ -38,6 +39,7 @@ pub mod prompt_box;
 pub mod raw_view;
 pub mod report;
 pub mod schema_form;
+pub mod sessions_ui;
 pub mod settings_ui;
 pub mod sidebar;
 pub mod slash;
@@ -47,6 +49,7 @@ pub mod titlebar;
 pub mod usage;
 pub mod widgets;
 pub mod workbench;
+pub mod workflow_ui;
 
 use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendOptions, Conversation, Detected};
 use craft_anything_engine::evidence::{ErrorCode, Evidence, ToolError, Unknown};
@@ -353,6 +356,36 @@ pub enum Done {
     Preview {
         path: PathBuf,
         image: Option<egui::TextureHandle>,
+    },
+    /// Workflows and workspace artifacts loaded via registered engine tools.
+    Workflows {
+        workflows: Result<Vec<craft_anything_engine::workflow::WorkflowRecord>, String>,
+        artifacts: Vec<craft_anything_engine::workspace_artifacts::WorkspaceArtifactRecord>,
+    },
+    /// Result of a workflow mutation or recovery diagnosis.
+    WorkflowAction {
+        result: Result<String, String>,
+        recovery: Option<(String, String, Box<craft_anything_engine::workflow::RecoveryPlan>)>,
+    },
+    /// Verified knowledge search results (`core_knowledge_search`).
+    KnowledgeSearch(Result<Vec<craft_anything_engine::knowledge::KnowledgeSearchHit>, String>),
+    /// Knowledge audit report (`core_knowledge_audit`).
+    KnowledgeAudit(Result<craft_anything_engine::knowledge::KnowledgeAuditReport, String>),
+    /// Knowledge lifecycle mutation (`core_knowledge_manage`).
+    KnowledgeManage(Result<String, String>),
+    /// Runtime session registry list (`runtime_session_list`).
+    RuntimeSessions(Result<Vec<craft_anything_engine::runtime_sessions::RuntimeSessionRecord>, String>),
+    /// Deterministic restore plan (`runtime_session_restore_plan`).
+    RuntimeSessionRestorePlan(Result<craft_anything_engine::runtime_sessions::RestorePlan, String>),
+    /// Result of runtime session heartbeat, disconnect or restore.
+    RuntimeSessionAction(Result<String, String>),
+    /// Capabilities & engines five-layer readiness reports (`setup_capabilities_show`).
+    CapabilitiesReport(Result<Vec<craft_anything_engines::capabilities::CapabilityReport>, String>),
+    CapabilitiesPlan(Result<craft_anything_engines::capabilities::InstallPlan, String>),
+    /// Batch installation completion (`setup_install_run`).
+    CapabilitiesInstall {
+        result: Result<String, String>,
+        installed_ids: Vec<String>,
     },
     Nothing,
 }
@@ -721,6 +754,14 @@ pub struct CraftApp {
     /// The system's light or dark appearance, read each frame: the System theme follows it.
     system_theme: Option<egui::Theme>,
     started: bool,
+    /// Right-pane Workflow panel state (`core_workflow_*`, `project_artifact_*`).
+    pub workflow: workflow_ui::WorkflowPanelState,
+    /// Right-pane Knowledge panel state (`core_knowledge_*`).
+    pub knowledge: knowledge_ui::KnowledgePanelState,
+    /// Bottom-pane Runtime Sessions panel state (`runtime_session_*`).
+    pub sessions: sessions_ui::SessionsPanelState,
+    /// Settings -> Engines "Capabilities & Engines" readiness matrix and install flow (`setup_*`).
+    pub capabilities: settings_ui::CapabilitiesUiState,
 }
 
 impl CraftApp {
@@ -846,6 +887,10 @@ impl CraftApp {
             applied_theme: None,
             system_theme: None,
             started: false,
+            workflow: Default::default(),
+            knowledge: Default::default(),
+            sessions: Default::default(),
+            capabilities: Default::default(),
         };
         // A config.toml that couldn't be read or set aside is said here, where the person is
         // looking, and not only in the log: every save is refused until it's fixed.
@@ -1094,7 +1139,8 @@ impl CraftApp {
     pub fn finish_first_run(&mut self) {
         self.settings.first_run_done = true;
         self.settings_changed();
-        self.state.screen = Screen::Home;
+        self.state.screen = Screen::Workbench;
+        self.ensure_rail_loaded();
     }
 
     // ---- session snapshot -------------------------------------------------------------------
@@ -1846,12 +1892,20 @@ impl CraftApp {
         }
         self.raw.record(&raw_view::console_agent(self.state.backend.as_deref()), &events);
         for e in events {
+            chat::apply_subagent_event(&mut self.state.subagents, &e);
             chat::apply_event(&mut self.state.chat, e.clone());
             match e {
                 // A chat answer's tool may have saved or forgotten a sign-in, and no job ends for it.
-                AgentEvent::ToolFinished { .. } => {
+                AgentEvent::ToolFinished { tool, .. } => {
                     self.view_dirty = true;
                     self.sign_in_known = None;
+                    if tool.starts_with("core_workflow_") || tool.starts_with("project_artifact_") {
+                        self.workflow.loaded = false;
+                    } else if tool.starts_with("runtime_session_") {
+                        self.sessions.loaded = false;
+                    } else if tool.starts_with("core_knowledge_") {
+                        self.knowledge.loaded = false;
+                    }
                 }
                 AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate } => {
                     self.view_dirty = true;
@@ -1893,6 +1947,531 @@ impl CraftApp {
         } else if let Some(c) = self.conversation.as_mut() {
             c.answer_consent(call_id, allow);
         }
+    }
+
+    /// Send mid-run steering guidance to the active agent conversation without stopping it.
+    pub fn steer_conversation(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.state.chat.push(ChatItem::Steering(trimmed.to_string()));
+        if let Some(c) = self.conversation.as_mut() {
+            c.steer(trimmed);
+        }
+        self.log(false, format!("Steering sent: {trimmed}"));
+    }
+
+    /// Answer a structured interactive prompt (`AgentEvent::InteractivePrompt`).
+    pub fn answer_interactive_prompt(&mut self, request_id: &str, response: craft_anything_ai::PromptResponse) {
+        for item in &mut self.state.chat {
+            if let ChatItem::Prompt { request_id: id, response: r @ None, .. } = item
+                && id == request_id
+            {
+                *r = Some(response.clone());
+            }
+        }
+        if let Some(c) = self.conversation.as_mut() {
+            c.answer_prompt(request_id, response);
+        }
+    }
+
+    /// Jump the Workbench center pane to an address or offset parsed from an Evidence location.
+    pub fn jump_to_locator(&mut self, locator: evidence_ui::ParsedLocator, tab: CenterTab) {
+        self.state.screen = Screen::Workbench;
+        if tab == CenterTab::Hex {
+            if let Some(off) = locator.hex_offset() {
+                self.state.hex_jump_offset = Some(off);
+                self.state.hex_selected_offset = Some(off);
+            }
+            self.state.views.remove(&CenterTab::Hex);
+            self.state.center = CenterTab::Hex;
+            return;
+        }
+        let mut obj = serde_json::Map::new();
+        if let Some(addr) = locator.primary_address() {
+            obj.insert("address".into(), json!(addr));
+        }
+        if let Some(m) = &locator.module {
+            obj.insert("module".into(), json!(m));
+        }
+        obj.insert("locator".into(), json!(locator.raw));
+        self.state.selection = Some(Value::Object(obj));
+        self.state.center = tab;
+        self.state.views.remove(&tab);
+        if self.first_tool(tab.tools()).is_some() {
+            self.load_view(tab);
+        }
+    }
+
+    /// Execute a reverse-engineering context quick action from Disassembly / Pseudo-C / Hex / Graph / Network.
+    pub fn trigger_re_quick_action(&mut self, action: workbench::ReQuickAction, ctx: workbench::ReActionContext) {
+        let where_desc = match (&ctx.symbol, &ctx.address) {
+            (Some(s), Some(a)) => format!("symbol `{s}` at `{a}`"),
+            (Some(s), None) => format!("symbol `{s}`"),
+            (None, Some(a)) => format!("address `{a}`"),
+            (None, None) => format!("active view `{}`", ctx.tab.title()),
+        };
+        let target_desc = if ctx.target_sha256.is_empty() {
+            format!("target `{}`", ctx.target_name)
+        } else {
+            format!("target `{}` (sha256 `{}`)", ctx.target_name, ctx.target_sha256)
+        };
+        match action {
+            workbench::ReQuickAction::DeepAnalyze => {
+                let prompt = format!(
+                    "Deep-analyze {where_desc} in {target_desc}. Inspect callers, data flow, crypto/protocol logic, and cite evidence IDs for every claim."
+                );
+                self.state.input = prompt;
+                self.state.bottom = state::BottomTab::Agent;
+                self.state.bottom_open = true;
+                self.state.focus_composer = true;
+            }
+            workbench::ReQuickAction::FridaHook => {
+                let prompt = format!(
+                    "Generate a targeted Frida hook / JNI trace plan for {where_desc} in {target_desc} (bounded scope, capture arguments and return values, clean detach)."
+                );
+                self.state.input = prompt;
+                self.state.bottom = state::BottomTab::Agent;
+                self.state.bottom_open = true;
+                self.state.focus_composer = true;
+            }
+            workbench::ReQuickAction::UnidbgTriton => {
+                let prompt = format!(
+                    "Analyze {where_desc} in {target_desc} using Unidbg emulation or Triton symbolic replay with explicit bounded budgets and input vectors."
+                );
+                self.state.input = prompt;
+                self.state.bottom = state::BottomTab::Agent;
+                self.state.bottom_open = true;
+                self.state.focus_composer = true;
+            }
+            workbench::ReQuickAction::RecordEvidenceBindWorkflow => {
+                let statement = format!("Reverse-engineering anchor at {where_desc} in {target_desc}.");
+                if let Some(ev_id) = ctx.evidence_id {
+                    self.run_tool(
+                        "core_finding_record",
+                        json!({
+                            "statement": statement,
+                            "evidence_ids": [ev_id],
+                            "confidence": "derived",
+                        }),
+                        Route::Silent,
+                        Consent::NotAsked,
+                    );
+                    self.toast("Recorded finding from current evidence anchor", false);
+                } else {
+                    self.run_tool(
+                        "core_hypothesis_record",
+                        json!({
+                            "claim": statement,
+                        }),
+                        Route::Silent,
+                        Consent::NotAsked,
+                    );
+                    self.toast("Recorded investigation hypothesis for current anchor", false);
+                }
+                self.state.right = if self.workflow.active().is_some() { state::RightTab::Workflow } else { state::RightTab::Evidence };
+            }
+        }
+    }
+
+    // ---- Goal 8 Workbench panels (Workflow, Knowledge, Runtime Sessions, Capabilities) ------
+
+    /// Load workflows (`core_workflow_list`) and workspace artifacts (`project_artifact_list`) off the UI thread.
+    pub fn refresh_workflows(&mut self) {
+        if self.workflow.loading {
+            return;
+        }
+        self.workflow.loading = true;
+        self.workflow.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Load workflows", false, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let workflows = match engine.call("core_workflow_show", json!({}), opts) {
+                Ok(ToolOutput::Value(v)) => {
+                    serde_json::from_value::<Vec<craft_anything_engine::workflow::WorkflowRecord>>(v.get("workflows").cloned().unwrap_or_else(|| json!([])))
+                        .map_err(|e| e.to_string())
+                }
+                Ok(ToolOutput::Evidence(e)) => serde_json::from_value::<Vec<craft_anything_engine::workflow::WorkflowRecord>>(
+                    e.result.get("workflows").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e.message),
+            };
+            let opts_art = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let artifacts = match engine.call("project_artifact_list", json!({}), opts_art) {
+                Ok(ToolOutput::Value(v)) => serde_json::from_value::<Vec<craft_anything_engine::workspace_artifacts::WorkspaceArtifactRecord>>(
+                    v.get("artifacts").cloned().unwrap_or_else(|| json!([])),
+                )
+                .unwrap_or_default(),
+                Ok(ToolOutput::Evidence(e)) => serde_json::from_value::<Vec<craft_anything_engine::workspace_artifacts::WorkspaceArtifactRecord>>(
+                    e.result.get("artifacts").cloned().unwrap_or_else(|| json!([])),
+                )
+                .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            Ok(Done::Workflows { workflows, artifacts })
+        });
+    }
+
+    /// Explicitly waive a workflow acceptance criterion with a mandatory written reason (`core_workflow_acceptance_waive`).
+    pub fn waive_workflow_acceptance(&mut self, workflow_id: String, criterion_id: String, reason: String) {
+        if reason.trim().is_empty() {
+            self.workflow.error = Some(tr("A written reason is required to waive an acceptance criterion."));
+            return;
+        }
+        self.workflow.busy_action = true;
+        self.workflow.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Waive acceptance criterion", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone());
+            let res = engine.call(
+                "core_workflow_acceptance_waive",
+                json!({
+                    "workflow_id": workflow_id,
+                    "criterion_id": criterion_id,
+                    "reason": reason,
+                    "approved_by_user": true,
+                }),
+                opts,
+            );
+            let result = match res {
+                Ok(_) => Ok(format!("Waived criterion {criterion_id}")),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::WorkflowAction { result, recovery: None })
+        });
+    }
+
+    /// Explicitly approve a workflow dependency for Delivery scope (`core_workflow_dependency_approve`).
+    pub fn approve_workflow_dependency(&mut self, workflow_id: String, dependency_id: String, reason: String) {
+        if reason.trim().is_empty() {
+            self.workflow.error = Some(tr("A written reason is required to approve a dependency for delivery."));
+            return;
+        }
+        self.workflow.busy_action = true;
+        self.workflow.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Approve dependency for delivery", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone());
+            let res = engine.call(
+                "core_workflow_dependency_approve",
+                json!({
+                    "workflow_id": workflow_id,
+                    "dependency_id": dependency_id,
+                    "reason": reason,
+                    "approved_by_user": true,
+                }),
+                opts,
+            );
+            let result = match res {
+                Ok(_) => Ok(format!("Approved dependency {dependency_id} for delivery")),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::WorkflowAction { result, recovery: None })
+        });
+    }
+
+    /// Run refutation cascade check across a workflow (`core_workflow_refutation_cascade`).
+    pub fn cascade_workflow_refutation(&mut self, workflow_id: String) {
+        self.workflow.busy_action = true;
+        self.workflow.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Check workflow refutations", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let result = match engine.call("core_workflow_refutation_cascade", json!({ "workflow_id": workflow_id }), opts) {
+                Ok(_) => Ok("Refutation cascade updated".into()),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::WorkflowAction { result, recovery: None })
+        });
+    }
+
+    /// Diagnose or apply recovery for a failed workflow step (`core_workflow_recover`).
+    pub fn recover_workflow_step(&mut self, workflow_id: String, step_id: String, error: Option<String>, apply: bool) {
+        self.workflow.busy_action = true;
+        self.workflow.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Workflow recovery", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let mut params = json!({
+                "workflow_id": workflow_id,
+                "step_id": step_id,
+                "apply": apply,
+            });
+            if let Some(err) = error {
+                params["raw_error"] = json!(err);
+            }
+            match engine.call("core_workflow_step_recover", params, opts) {
+                Ok(out) => {
+                    let val = match out {
+                        ToolOutput::Value(v) => v,
+                        ToolOutput::Evidence(e) => e.result,
+                    };
+                    let plan = val.get("plan").cloned().and_then(|p| serde_json::from_value::<craft_anything_engine::workflow::RecoveryPlan>(p).ok());
+                    let msg = if apply { format!("Applied recovery for {step_id}") } else { format!("Recovery plan ready for {step_id}") };
+                    Ok(Done::WorkflowAction { result: Ok(msg), recovery: plan.map(|p| (workflow_id, step_id, Box::new(p))) })
+                }
+                Err(e) => Ok(Done::WorkflowAction { result: Err(e.message), recovery: None }),
+            }
+        });
+    }
+
+    /// Clean explicit named relative paths from `.cany/artifacts/` via `project_artifact_clean`.
+    pub fn clean_workspace_artifacts(
+        &mut self,
+        paths: Vec<String>,
+        protected_approval: Option<craft_anything_engine::workspace_artifacts::ProtectedDeletionApproval>,
+    ) {
+        self.workflow.busy_action = true;
+        self.workflow.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Clean workspace artifacts", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone());
+            let mut params = json!({ "paths": paths });
+            if let Some(approval) = protected_approval {
+                params["protected_approval"] = serde_json::to_value(approval).unwrap_or(Value::Null);
+            }
+            let result = match engine.call("project_artifact_clean", params, opts) {
+                Ok(_) => Ok("Cleaned selected artifacts".into()),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::WorkflowAction { result, recovery: None })
+        });
+    }
+
+    /// Search verified knowledge via `core_knowledge_search`.
+    pub fn search_knowledge(&mut self) {
+        if self.knowledge.loading {
+            return;
+        }
+        self.knowledge.loading = true;
+        self.knowledge.error = None;
+        let mut params = json!({
+            "include_bundled": self.knowledge.include_bundled,
+            "include_stale": self.knowledge.include_stale,
+            "include_inactive": self.knowledge.include_inactive,
+            "limit": 30,
+        });
+        let q = self.knowledge.query.trim();
+        if !q.is_empty() {
+            params["query"] = json!(q);
+        }
+        let fmt = self.knowledge.target_format.trim();
+        if !fmt.is_empty() {
+            params["target_format"] = json!(fmt);
+        }
+        let engine = self.engine.clone();
+        self.jobs.spawn("Search knowledge", false, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let res = match engine.call("core_knowledge_search", params, opts) {
+                Ok(ToolOutput::Value(v)) => {
+                    serde_json::from_value::<Vec<craft_anything_engine::knowledge::KnowledgeSearchHit>>(v.get("hits").cloned().unwrap_or_else(|| json!([])))
+                        .map_err(|e| e.to_string())
+                }
+                Ok(ToolOutput::Evidence(e)) => serde_json::from_value::<Vec<craft_anything_engine::knowledge::KnowledgeSearchHit>>(
+                    e.result.get("hits").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::KnowledgeSearch(res))
+        });
+    }
+
+    /// Audit knowledge records for staleness and duplicates via `core_knowledge_audit`.
+    pub fn audit_knowledge(&mut self, mark_stale: bool) {
+        self.knowledge.loading = true;
+        self.knowledge.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Audit knowledge", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let res = match engine.call("core_knowledge_audit", json!({ "mark_stale": mark_stale }), opts) {
+                Ok(ToolOutput::Value(v)) => serde_json::from_value::<craft_anything_engine::knowledge::KnowledgeAuditReport>(v).map_err(|e| e.to_string()),
+                Ok(ToolOutput::Evidence(e)) => {
+                    serde_json::from_value::<craft_anything_engine::knowledge::KnowledgeAuditReport>(e.result).map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::KnowledgeAudit(res))
+        });
+    }
+
+    /// Expire, disable or reactivate a knowledge record via `core_knowledge_manage`.
+    pub fn manage_knowledge(&mut self, record_id: String, action: &'static str, reason: String) {
+        self.knowledge.loading = true;
+        self.knowledge.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Update knowledge record", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let res = match engine.call("core_knowledge_manage", json!({ "record_id": record_id, "action": action, "reason": reason }), opts) {
+                Ok(_) => Ok(format!("Updated knowledge record {record_id} ({action})")),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::KnowledgeManage(res))
+        });
+    }
+
+    /// List registered dynamic runtime sessions (`runtime_session_list`).
+    pub fn refresh_runtime_sessions(&mut self) {
+        if self.sessions.loading {
+            return;
+        }
+        self.sessions.loading = true;
+        self.sessions.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Load runtime sessions", false, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let res = match engine.call("runtime_session_list", json!({ "include_closed": true, "include_events": true }), opts) {
+                Ok(ToolOutput::Value(v)) => serde_json::from_value::<Vec<craft_anything_engine::runtime_sessions::RuntimeSessionRecord>>(
+                    v.get("sessions").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| e.to_string()),
+                Ok(ToolOutput::Evidence(e)) => serde_json::from_value::<Vec<craft_anything_engine::runtime_sessions::RuntimeSessionRecord>>(
+                    e.result.get("sessions").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::RuntimeSessions(res))
+        });
+    }
+
+    /// Refresh heartbeat or safely mark a runtime session disconnected (`runtime_session_heartbeat`).
+    pub fn heartbeat_runtime_session(&mut self, session_id: String, status: Option<craft_anything_engine::runtime_sessions::RuntimeSessionStatus>) {
+        self.sessions.loading = true;
+        self.sessions.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Update runtime session", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let mut params = json!({ "session_id": session_id });
+            if let Some(st) = status {
+                params["status"] = serde_json::to_value(st).unwrap_or(Value::Null);
+            }
+            let res = match engine.call("runtime_session_heartbeat", params, opts) {
+                Ok(_) => Ok(if status.is_some() { format!("Disconnected session {session_id}") } else { format!("Heartbeat updated for {session_id}") }),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::RuntimeSessionAction(res))
+        });
+    }
+
+    /// Compute a deterministic restore plan for a runtime session (`runtime_session_restore_plan`).
+    pub fn plan_runtime_session_restore(&mut self, session_id: String) {
+        self.sessions.loading = true;
+        self.sessions.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Build restore plan", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let res = match engine.call("runtime_session_restore_plan", json!({ "session_id": session_id }), opts) {
+                Ok(ToolOutput::Value(v)) => {
+                    let plan_val = v.get("restore_plan").cloned().unwrap_or(v);
+                    serde_json::from_value::<craft_anything_engine::runtime_sessions::RestorePlan>(plan_val).map_err(|e| e.to_string())
+                }
+                Ok(ToolOutput::Evidence(e)) => {
+                    let plan_val = e.result.get("restore_plan").cloned().unwrap_or(e.result);
+                    serde_json::from_value::<craft_anything_engine::runtime_sessions::RestorePlan>(plan_val).map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::RuntimeSessionRestorePlan(res))
+        });
+    }
+
+    /// Execute the tool suggested by a `RestorePlan` on a background worker.
+    pub fn execute_runtime_session_restore(&mut self, plan: craft_anything_engine::runtime_sessions::RestorePlan) {
+        self.sessions.loading = true;
+        self.sessions.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn(format!("Restore {}", plan.session_id), true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone());
+            let res = match engine.call(&plan.restore_tool, plan.restore_params, opts) {
+                Ok(_) => Ok(format!("Restored session {} via {}", plan.session_id, plan.restore_tool)),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::RuntimeSessionAction(res))
+        });
+    }
+
+    /// Probe the five-layer Capabilities & Engines matrix (`setup_capabilities_show`).
+    pub fn refresh_capabilities(&mut self) {
+        if self.capabilities.loading {
+            return;
+        }
+        self.capabilities.loading = true;
+        self.capabilities.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Probe capabilities", false, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let res = match engine.call("setup_capabilities_show", json!({}), opts) {
+                Ok(ToolOutput::Value(v)) => serde_json::from_value::<Vec<craft_anything_engines::capabilities::CapabilityReport>>(
+                    v.get("capabilities").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| e.to_string()),
+                Ok(ToolOutput::Evidence(e)) => serde_json::from_value::<Vec<craft_anything_engines::capabilities::CapabilityReport>>(
+                    e.result.get("capabilities").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::CapabilitiesReport(res))
+        });
+    }
+
+    /// Build a read-only installation plan for the selected missing dependencies (`setup_install_plan`).
+    pub fn plan_capabilities_install(&mut self) {
+        let tool_ids: Vec<String> = self.capabilities.selected_missing.iter().cloned().collect();
+        if tool_ids.is_empty() || self.capabilities.planning {
+            return;
+        }
+        self.capabilities.planning = true;
+        self.capabilities.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Build install plan", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
+            let res = match engine.call("setup_install_plan", json!({ "tools": tool_ids }), opts) {
+                Ok(ToolOutput::Value(v)) => {
+                    let plan_val = v.get("plan").cloned().unwrap_or(v);
+                    serde_json::from_value::<craft_anything_engines::capabilities::InstallPlan>(plan_val).map_err(|e| e.to_string())
+                }
+                Ok(ToolOutput::Evidence(e)) => {
+                    let plan_val = e.result.get("plan").cloned().unwrap_or(e.result);
+                    serde_json::from_value::<craft_anything_engines::capabilities::InstallPlan>(plan_val).map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::CapabilitiesPlan(res))
+        });
+    }
+
+    /// Execute the confirmed batch installation plan (`setup_install_run`) and notify the active session on success.
+    pub fn run_capabilities_install(&mut self) {
+        let Some(plan) = self.capabilities.plan.clone() else { return };
+        if self.capabilities.installing {
+            return;
+        }
+        self.capabilities.installing = true;
+        self.capabilities.error = None;
+        let tool_ids = plan.requested_tools.clone();
+        let digest = plan.plan_digest.clone();
+        let engine = self.engine.clone();
+        self.jobs.spawn("Install selected tools", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone());
+            let res = engine.call(
+                "setup_install_run",
+                json!({
+                    "tools": tool_ids,
+                    "approved": true,
+                    "expected_plan_digest": digest,
+                }),
+                opts,
+            );
+            let result = match res {
+                Ok(_) => Ok(format!("Installed {} tool(s)", tool_ids.len())),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::CapabilitiesInstall { result, installed_ids: tool_ids })
+        });
     }
 
     fn allow_for_project(&mut self, tool: String) {
@@ -2078,6 +2657,136 @@ impl CraftApp {
         };
         match done {
             Done::Nothing => {}
+            Done::Workflows { workflows, artifacts } => {
+                self.workflow.loading = false;
+                self.workflow.loaded = true;
+                self.workflow.artifacts = artifacts;
+                match workflows {
+                    Ok(list) => {
+                        if self.workflow.selected_id.as_ref().is_none_or(|id| !list.iter().any(|w| &w.id == id)) {
+                            self.workflow.selected_id = list.first().map(|w| w.id.clone());
+                        }
+                        self.workflow.workflows = list;
+                    }
+                    Err(err) => self.workflow.error = Some(err),
+                }
+            }
+            Done::WorkflowAction { result, recovery } => {
+                self.workflow.busy_action = false;
+                if let Some((wf_id, step_id, plan)) = recovery {
+                    self.workflow.recovery_plans.insert((wf_id, step_id), *plan);
+                }
+                match result {
+                    Ok(msg) => {
+                        self.toast(msg, false);
+                        self.workflow.loaded = false;
+                        self.refresh_workflows();
+                    }
+                    Err(err) => {
+                        self.workflow.error = Some(err.clone());
+                        self.toast(err, true);
+                    }
+                }
+            }
+            Done::KnowledgeSearch(res) => {
+                self.knowledge.loading = false;
+                self.knowledge.loaded = true;
+                match res {
+                    Ok(hits) => self.knowledge.hits = hits,
+                    Err(err) => self.knowledge.error = Some(err),
+                }
+            }
+            Done::KnowledgeAudit(res) => {
+                self.knowledge.loading = false;
+                match res {
+                    Ok(report) => {
+                        self.knowledge.audit = Some(report);
+                        self.knowledge.loaded = false;
+                        self.search_knowledge();
+                    }
+                    Err(err) => self.knowledge.error = Some(err),
+                }
+            }
+            Done::KnowledgeManage(res) => {
+                self.knowledge.loading = false;
+                match res {
+                    Ok(msg) => {
+                        self.toast(msg, false);
+                        self.knowledge.loaded = false;
+                        self.search_knowledge();
+                    }
+                    Err(err) => self.knowledge.error = Some(err),
+                }
+            }
+            Done::RuntimeSessions(res) => {
+                self.sessions.loading = false;
+                self.sessions.loaded = true;
+                match res {
+                    Ok(list) => {
+                        if self.sessions.selected_id.as_ref().is_none_or(|id| !list.iter().any(|s| &s.id == id)) {
+                            self.sessions.selected_id = list.first().map(|s| s.id.clone());
+                        }
+                        self.sessions.sessions = list;
+                    }
+                    Err(err) => self.sessions.error = Some(err),
+                }
+            }
+            Done::RuntimeSessionRestorePlan(res) => {
+                self.sessions.loading = false;
+                match res {
+                    Ok(plan) => self.sessions.restore_plan = Some(plan),
+                    Err(err) => self.sessions.error = Some(err),
+                }
+            }
+            Done::RuntimeSessionAction(res) => {
+                self.sessions.loading = false;
+                match res {
+                    Ok(msg) => {
+                        self.toast(msg, false);
+                        self.sessions.restore_plan = None;
+                        self.sessions.loaded = false;
+                        self.refresh_runtime_sessions();
+                    }
+                    Err(err) => self.sessions.error = Some(err),
+                }
+            }
+            Done::CapabilitiesReport(res) => {
+                self.capabilities.loading = false;
+                self.capabilities.loaded = true;
+                match res {
+                    Ok(reports) => self.capabilities.reports = reports,
+                    Err(err) => self.capabilities.error = Some(err),
+                }
+            }
+            Done::CapabilitiesPlan(res) => {
+                self.capabilities.planning = false;
+                match res {
+                    Ok(plan) => self.capabilities.plan = Some(plan),
+                    Err(err) => self.capabilities.error = Some(err),
+                }
+            }
+            Done::CapabilitiesInstall { result, installed_ids } => {
+                self.capabilities.installing = false;
+                match result {
+                    Ok(msg) => {
+                        self.capabilities.last_install_summary = Some(msg.clone());
+                        self.capabilities.plan = None;
+                        self.capabilities.selected_missing.clear();
+                        self.capabilities.loaded = false;
+                        self.toast(msg, false);
+                        self.refresh_capabilities();
+                        // Install-then-dispatch: notify active session that newly installed tools are ready.
+                        if !installed_ids.is_empty() && self.conversation.as_ref().is_some_and(|c| c.is_busy()) {
+                            let notice = format!("Capabilities installed and verified ready ({}). Resume the pending step now.", installed_ids.join(", "));
+                            self.steer_conversation(&notice);
+                        }
+                    }
+                    Err(err) => {
+                        self.capabilities.error = Some(err.clone());
+                        self.toast(err, true);
+                    }
+                }
+            }
             Done::Projects(mut p) => {
                 p.retain(|w| self.settings.lists_project(&w.root));
                 if let Some(ws) = &self.workspace
@@ -2383,7 +3092,14 @@ impl CraftApp {
                         let id = self.next_consent;
                         self.next_consent += 1;
                         self.pending_consent.insert(id, (tool.clone(), params, Route::Chat { intro, cta }, detach));
-                        self.state.chat.push(ChatItem::Consent { call_id: format!("ui:{id}"), tool, title, explanation: e.message, answer: None });
+                        self.state.chat.push(ChatItem::Consent {
+                            call_id: format!("ui:{id}"),
+                            tool,
+                            title,
+                            explanation: e.message,
+                            answer: None,
+                            subagent_id: None,
+                        });
                         return;
                     }
                     Err(e) if clean_room::is_refusal(&e) => {
@@ -2529,7 +3245,7 @@ impl CraftApp {
             return;
         }
 
-        if self.beginner() || self.state.screen != Screen::Workbench {
+        if self.state.screen != Screen::Workbench {
             egui::Panel::left("app-sidebar")
                 .exact_size(sidebar::width(self, &ctx))
                 .resizable(false)

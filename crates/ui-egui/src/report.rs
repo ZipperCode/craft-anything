@@ -75,6 +75,15 @@ pub fn markdown(chat: &[ChatItem], target: Option<&TargetInfo>, clean_room: bool
                 };
                 let _ = writeln!(out, "- Permission to run *{title}*: {a}\n");
             }
+            ChatItem::Prompt { title, response, .. } => {
+                let _ = writeln!(out, "- Interactive prompt *{title}*: {:?}\n", response);
+            }
+            ChatItem::Receipt(r) => {
+                let _ = writeln!(out, "- Delivery receipt ({}): {}\n", r.touched_workflow_ids.join(", "), r.summary);
+            }
+            ChatItem::Steering(text) => {
+                let _ = writeln!(out, "- Steering: {text}\n");
+            }
             ChatItem::Error { message, remediation, .. } => {
                 let _ = writeln!(out, "> ⚠ {message}{}\n", remediation.as_ref().map(|r| format!(" {r}")).unwrap_or_default());
             }
@@ -107,6 +116,7 @@ mod tests {
                 title: "Run it".into(),
                 explanation: String::new(),
                 answer: Some(ConsentAnswer::Deny),
+                subagent_id: None,
             },
         ];
         let md = markdown(&chat, None, true);

@@ -447,6 +447,19 @@ fn path_field(ui: &mut Ui, value: &mut Option<PathBuf>, name: &str, hint: &str) 
     }
     false
 }
+/// State for the Settings -> Engines "Capabilities & Engines" readiness matrix and batch installer.
+#[derive(Debug, Clone, Default)]
+pub struct CapabilitiesUiState {
+    pub reports: Vec<craft_anything_engines::capabilities::CapabilityReport>,
+    pub selected_missing: std::collections::BTreeSet<String>,
+    pub plan: Option<craft_anything_engines::capabilities::InstallPlan>,
+    pub last_install_summary: Option<String>,
+    pub loading: bool,
+    pub loaded: bool,
+    pub planning: bool,
+    pub installing: bool,
+    pub error: Option<String>,
+}
 
 fn engines(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
@@ -461,6 +474,8 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
             }
         },
     );
+    ui.add_space(theme::space::MD);
+    capabilities_matrix(app, ui, &t);
     ui.add_space(theme::space::MD);
     row(ui, "Ghidra", "Adds its decompiler to Deep mode. Craft Anything can download and set it up for you.", |ui| {
         crate::engine_ui::ghidra_status(app, ui);
@@ -505,6 +520,200 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
     if changed {
         app.settings_changed();
     }
+}
+
+fn capabilities_matrix(app: &mut CraftApp, ui: &mut Ui, t: &Tokens) {
+    use craft_anything_engines::capabilities::{LayerState, ReadinessStage, ToolAvailability};
+
+    if !app.capabilities.loaded && !app.capabilities.loading && !app.headless {
+        app.refresh_capabilities();
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        widgets::caption(ui, "Capabilities & Engines");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::button(ui, "refresh-cw", theme::ControlSize::Small, false, "Refresh capabilities").clicked() {
+                app.refresh_capabilities();
+            }
+            if app.capabilities.loading || app.capabilities.planning || app.capabilities.installing {
+                ui.add(widgets::Spinner::new().size(14.0).color(t.accent));
+            }
+        });
+    });
+    ui.label(
+        RichText::new(tr(
+            "Five-layer readiness across reverse-engineering scenarios. Select missing dependencies to preview an install plan before installing.",
+        ))
+        .color(t.text_faint)
+        .size(theme::CAPTION),
+    );
+    ui.add_space(theme::space::XS);
+
+    if let Some(err) = &app.capabilities.error {
+        ui.add(egui::Label::new(RichText::new(err).color(t.danger).size(theme::CAPTION)).wrap());
+        ui.add_space(theme::space::XS);
+    }
+    if let Some(summary) = &app.capabilities.last_install_summary {
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, "check", theme::icon::SM, t.success);
+            ui.add(egui::Label::new(RichText::new(summary).color(t.success).size(theme::CAPTION)).wrap());
+        });
+        ui.add_space(theme::space::XS);
+    }
+
+    let reports = app.capabilities.reports.clone();
+    if reports.is_empty() {
+        if !app.capabilities.loading && widgets::secondary(ui, Some("radar"), "Probe capabilities").clicked() {
+            app.refresh_capabilities();
+        }
+        return;
+    }
+
+    let mut want_plan = false;
+    let mut want_run = false;
+    for cap in &reports {
+        widgets::panel(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&cap.name).font(theme::semibold(theme::SMALL)).color(t.text));
+                let (icon, label, col) = match cap.stage {
+                    ReadinessStage::ExecutedVerified => ("shield-check", "Verified", t.success),
+                    ReadinessStage::TargetMatched => ("check", "Target matched", t.success),
+                    ReadinessStage::TransportConnected => ("activity", "Connected", t.accent_ink),
+                    ReadinessStage::Configured => ("check", "Configured", t.success),
+                    ReadinessStage::Installed => ("check", "Installed", t.accent_ink),
+                    ReadinessStage::Missing => ("triangle-alert", "Missing", t.warning),
+                    ReadinessStage::PlatformUnsupported => ("circle-stop", "Unsupported platform", t.danger),
+                };
+                egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::CHIP).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        icons::show(ui, icon, theme::icon::SM, col);
+                        ui.label(RichText::new(tr(label)).size(theme::TINY).color(col));
+                    });
+                });
+                widgets::pill(ui, &format!("{:?}", cap.category), t.text_dim, t.raised);
+            });
+            ui.add(egui::Label::new(RichText::new(&cap.description).size(theme::TINY).color(t.text_dim)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                let layers = &cap.layers;
+                cap_layer_chip(ui, "Installed", layers.installed, t);
+                cap_layer_chip(ui, "Configured", layers.configured, t);
+                cap_layer_chip(ui, "Transport", layers.transport_connected == LayerState::Verified, t);
+                cap_layer_chip(ui, "Target", layers.target_matched == LayerState::Verified, t);
+                cap_layer_chip(ui, "Verified", layers.executed_verified == LayerState::Verified, t);
+            });
+            let missing_tools: Vec<String> = cap
+                .external_tools
+                .iter()
+                .filter(|tool| tool.platform_supported && matches!(tool.availability, ToolAvailability::Missing))
+                .map(|tool| tool.id.clone())
+                .collect();
+            if !missing_tools.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tr("Missing:")).size(theme::TINY).color(t.warning));
+                    for tool_id in &missing_tools {
+                        let mut checked = app.capabilities.selected_missing.contains(tool_id);
+                        if ui.checkbox(&mut checked, tool_id).changed() {
+                            if checked {
+                                app.capabilities.selected_missing.insert(tool_id.clone());
+                            } else {
+                                app.capabilities.selected_missing.remove(tool_id);
+                            }
+                            app.capabilities.plan = None;
+                        }
+                    }
+                });
+            }
+            if !cap.missing_prerequisites.is_empty() {
+                ui.label(RichText::new(trf("Prerequisites: {deps}", &[("deps", &cap.missing_prerequisites.join(", "))])).size(theme::TINY).color(t.warning));
+            }
+            if !cap.fallback_resolution.chain.is_empty() {
+                let chain: Vec<&str> = cap.fallback_resolution.chain.iter().map(|opt| opt.id.as_str()).collect();
+                ui.label(RichText::new(trf("Fallback: {chain}", &[("chain", &chain.join(" -> "))])).font(theme::mono(theme::TINY)).color(t.text_faint));
+            }
+        });
+        ui.add_space(theme::space::XS);
+    }
+
+    if !app.capabilities.selected_missing.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if widgets::primary_icon(ui, Some("clipboard-list"), "Preview install plan", !app.capabilities.planning && !app.capabilities.installing).clicked() {
+                want_plan = true;
+            }
+            if widgets::secondary(ui, None, "Clear selection").clicked() {
+                app.capabilities.selected_missing.clear();
+                app.capabilities.plan = None;
+            }
+        });
+    }
+
+    if let Some(plan) = app.capabilities.plan.clone() {
+        ui.add_space(theme::space::SM);
+        egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.accent)).corner_radius(t.r_lg()).inner_margin(theme::pad::PANEL).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                icons::show(ui, "download", theme::icon::MD, t.accent_ink);
+                ui.label(RichText::new(tr("Install plan")).font(theme::semibold(theme::SMALL)).color(t.text));
+                widgets::pill(ui, &format!("{} executable / {} manual", plan.executable_step_count, plan.manual_step_count), t.accent_ink, t.accent_soft);
+            });
+            ui.label(
+                RichText::new(format!("digest: {}", plan.plan_digest.get(..16).unwrap_or(&plan.plan_digest)))
+                    .font(theme::mono(theme::TINY))
+                    .color(t.text_faint),
+            );
+            for step in &plan.steps {
+                ui.add_space(theme::space::XXS);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&step.id).font(theme::mono(theme::CAPTION)).color(t.text));
+                    widgets::pill(ui, &format!("{:?}", step.kind), t.text_dim, t.raised);
+                    if let Some(src) = &step.download_url {
+                        ui.label(RichText::new(src).size(theme::TINY).color(t.text_dim));
+                    }
+                });
+                if !step.prerequisites.is_empty() {
+                    ui.label(RichText::new(trf("Prerequisites: {deps}", &[("deps", &step.prerequisites.join(", "))])).size(theme::TINY).color(t.text_faint));
+                }
+                if let Some(note) = &step.manual_instructions {
+                    ui.add(egui::Label::new(RichText::new(note).size(theme::TINY).color(t.warning)).wrap());
+                }
+                for risk in &step.risk_notes {
+                    ui.add(egui::Label::new(RichText::new(risk).size(theme::TINY).color(t.danger)).wrap());
+                }
+            }
+            if plan.will_mutate_global_path || plan.will_mutate_shell_rc {
+                ui.label(RichText::new(tr("Note: install touches PATH or shell profile.")).size(theme::TINY).color(t.warning));
+            }
+            ui.add_space(theme::space::SM);
+            let can_run = plan.executable_step_count > 0 && !app.capabilities.installing;
+            ui.horizontal_wrapped(|ui| {
+                if widgets::primary_icon(ui, Some("download"), "Confirm and install", can_run).clicked() && can_run {
+                    want_run = true;
+                }
+                if widgets::secondary(ui, None, "Dismiss plan").clicked() {
+                    app.capabilities.plan = None;
+                }
+            });
+        });
+    }
+
+    if want_plan {
+        app.plan_capabilities_install();
+    }
+    if want_run {
+        app.run_capabilities_install();
+    }
+}
+
+fn cap_layer_chip(ui: &mut Ui, label: &str, ok: bool, t: &Tokens) {
+    let (icon, col) = if ok { ("check", t.success) } else { ("circle-help", t.text_faint) };
+    egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::CHIP).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            icons::show(ui, icon, theme::icon::SM, col);
+            ui.label(RichText::new(tr(label)).size(theme::TINY).color(col));
+        });
+    });
 }
 
 /// How an AI is paid for (a plan's sign-in, an API key or a server of the person's own) and, when

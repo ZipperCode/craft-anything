@@ -1,11 +1,12 @@
 //! The conversation: turning agent events into chat items, and drawing them (Beginner Ask screen
 //! and the Experienced agent console share the renderer).
 
-use crate::i18n::tr;
-use crate::state::{ChatItem, ConsentAnswer};
+use crate::i18n::{tr, trf};
+use crate::state::{ChatItem, ConsentAnswer, SubagentTrack};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, evidence_ui, glossary, icons, widgets};
-use craft_anything_ai::AgentEvent;
+use craft_anything_ai::receipt::{AcceptanceAuditStatus, DeliveryReceipt};
+use craft_anything_ai::{AgentEvent, PromptKind, PromptResponse};
 use craft_anything_engine::TargetKind;
 use egui::{Margin, RichText, Ui, Vec2};
 use serde_json::Value;
@@ -51,27 +52,17 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
                 None => chat.push(ChatItem::Tool { call_id, tool, ok: Some(ok), summary, evidence_id, evidence: None }),
             }
         }
-        AgentEvent::ConsentNeeded { call_id, tool, title, explanation, .. } => {
+        AgentEvent::ConsentNeeded { call_id, tool, title, explanation, subagent_id } => {
             end_streaming(chat);
-            chat.push(ChatItem::Consent { call_id, tool, title, explanation, answer: None });
+            chat.push(ChatItem::Consent { call_id, tool, title, explanation, answer: None, subagent_id });
         }
-        AgentEvent::InteractivePrompt { request_id, kind, title, message, options, .. } => {
+        AgentEvent::InteractivePrompt { request_id, kind, title, message, options, default_option, subagent_id } => {
             end_streaming(chat);
-            let explanation = if options.is_empty() { message } else { format!("{message}\nOptions: {}", options.join(", ")) };
-            match kind {
-                craft_anything_ai::PromptKind::Approval => {
-                    chat.push(ChatItem::Consent { call_id: request_id, tool: "interactive_prompt".into(), title, explanation, answer: None });
-                }
-                craft_anything_ai::PromptKind::Choice | craft_anything_ai::PromptKind::Input => {
-                    chat.push(ChatItem::Status(format!("{title}: {explanation}")));
-                }
-            }
+            chat.push(ChatItem::Prompt { request_id, kind, title, message, options, default_option, subagent_id, response: None });
         }
         AgentEvent::DeliveryReceipt { receipt } => {
-            if receipt.workflow_bound {
-                end_streaming(chat);
-                chat.push(ChatItem::Status(receipt.summary));
-            }
+            end_streaming(chat);
+            chat.push(ChatItem::Receipt(Box::new(receipt)));
         }
         AgentEvent::SubagentStarted { id, name, skills, .. } => {
             let tag = if skills.is_empty() { String::new() } else { format!(" [{}]", skills.join(", ")) };
@@ -113,6 +104,72 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
             }
             chat.push(ChatItem::Error { message, remediation, log });
         }
+    }
+}
+
+/// Update the live subagent progress list from an agent event.
+pub fn apply_subagent_event(subagents: &mut Vec<SubagentTrack>, e: &AgentEvent) {
+    match e {
+        AgentEvent::SubagentStarted { id, name, task, skills } => {
+            if let Some(existing) = subagents.iter_mut().find(|s| s.id == *id) {
+                existing.name = name.clone();
+                existing.task = task.clone();
+                existing.skills = skills.clone();
+                existing.status = "Running".into();
+                existing.finished_ok = None;
+            } else {
+                subagents.push(SubagentTrack {
+                    id: id.clone(),
+                    name: name.clone(),
+                    skills: skills.clone(),
+                    task: task.clone(),
+                    status: "Running".into(),
+                    tool: None,
+                    finished_ok: None,
+                    summary: None,
+                    evidence_ids: Vec::new(),
+                });
+            }
+        }
+        AgentEvent::SubagentProgress { id, name, status, tool } => {
+            if let Some(existing) = subagents.iter_mut().find(|s| s.id == *id) {
+                existing.status = status.clone();
+                existing.tool = tool.clone();
+            } else {
+                subagents.push(SubagentTrack {
+                    id: id.clone(),
+                    name: name.clone(),
+                    skills: Vec::new(),
+                    task: String::new(),
+                    status: status.clone(),
+                    tool: tool.clone(),
+                    finished_ok: None,
+                    summary: None,
+                    evidence_ids: Vec::new(),
+                });
+            }
+        }
+        AgentEvent::SubagentFinished { id, name, ok, summary, evidence_ids, .. } => {
+            if let Some(existing) = subagents.iter_mut().find(|s| s.id == *id) {
+                existing.status = if *ok { "Completed".into() } else { "Stopped".into() };
+                existing.finished_ok = Some(*ok);
+                existing.summary = Some(summary.clone());
+                existing.evidence_ids = evidence_ids.clone();
+            } else {
+                subagents.push(SubagentTrack {
+                    id: id.clone(),
+                    name: name.clone(),
+                    skills: Vec::new(),
+                    task: String::new(),
+                    status: if *ok { "Completed".into() } else { "Stopped".into() },
+                    tool: None,
+                    finished_ok: Some(*ok),
+                    summary: Some(summary.clone()),
+                    evidence_ids: evidence_ids.clone(),
+                });
+            }
+        }
+        _ => {}
     }
 }
 
@@ -304,6 +361,10 @@ fn history(app: &mut CraftApp, ui: &mut Ui, dense: bool, pad: f32, max_w: f32) {
             ui.add_space(pad);
             ui.vertical(|ui| {
                 ui.set_width(max_w);
+                if !app.state.subagents.is_empty() {
+                    subagents_bar(ui, &app.state.subagents);
+                    ui.add_space(theme::space::XS);
+                }
                 if app.state.chat.is_empty() {
                     greeting(app, ui, dense);
                 }
@@ -326,6 +387,7 @@ fn history(app: &mut CraftApp, ui: &mut Ui, dense: bool, pad: f32, max_w: f32) {
                 for a in actions {
                     match a {
                         ChatAction::Consent(id, ans) => app.answer_consent(&id, ans),
+                        ChatAction::Prompt(id, resp) => app.answer_interactive_prompt(&id, resp),
                         ChatAction::OpenLog(path) => app.open_log(&path),
                         ChatAction::AddBrain => {
                             app.state.settings_open = true;
@@ -366,6 +428,10 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, dense: bool) {
     let answering = app.answering();
     let hint = if dense { tr("Ask the agent…") } else { tr("Ask anything, e.g. \"What does this program do?\"") };
     ui.allocate_ui_with_layout(Vec2::new(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+        if app.conversation.as_ref().is_some_and(|c| c.is_busy()) {
+            steering_bar(app, ui);
+            ui.add_space(theme::space::XS);
+        }
         disabled_backend_recovery(app, ui);
         if let Some(a) = app.state.chat_attachment.clone() {
             attachment_chip(app, ui, &a);
@@ -466,8 +532,81 @@ fn disabled_backend_recovery(app: &mut CraftApp, ui: &mut Ui) {
 
 enum ChatAction {
     Consent(String, ConsentAnswer),
+    Prompt(String, PromptResponse),
     AddBrain,
     OpenLog(std::path::PathBuf),
+}
+
+/// Compact steering bar shown while an agent conversation is actively running, allowing the user
+/// to inject mid-run guidance via `Conversation::steer` without stopping the turn.
+fn steering_bar(app: &mut CraftApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(1.0, t.accent_soft)).corner_radius(t.r_sm()).inner_margin(theme::pad::FIELD_COMPACT).show(
+        ui,
+        |ui| {
+            ui.horizontal(|ui| {
+                icons::show(ui, "zap", theme::icon::SM, t.accent_ink);
+                let edit_w = (ui.available_width() - 96.0).max(80.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.state.steering_input)
+                        .desired_width(edit_w)
+                        .hint_text(tr("Steer running agent…"))
+                        .frame(widgets::text_field_frame_compact(&t)),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let can_send = !app.state.steering_input.trim().is_empty();
+                if (widgets::primary_icon(ui, Some("send"), "Steer", can_send).clicked() || enter) && can_send {
+                    let msg = std::mem::take(&mut app.state.steering_input);
+                    app.steer_conversation(&msg);
+                }
+            });
+        },
+    );
+}
+
+/// Collapsible progress strip for concurrent subagents (name, loaded skills, live status, evidence).
+fn subagents_bar(ui: &mut Ui, subagents: &[SubagentTrack]) {
+    let t = Tokens::get(ui.ctx());
+    let running = subagents.iter().filter(|s| s.finished_ok.is_none()).count();
+    let title = if running > 0 {
+        trf("Subagents ({running} running / {total} total)", &[("running", &running.to_string()), ("total", &subagents.len().to_string())])
+    } else {
+        trf("Subagents ({total})", &[("total", &subagents.len().to_string())])
+    };
+    egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.card_border)).corner_radius(t.r_sm()).inner_margin(theme::pad::FIELD_COMPACT).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(RichText::new(title).font(theme::medium(theme::CAPTION)).color(t.text))
+                .id_salt("subagents-progress-bar")
+                .default_open(running > 0)
+                .icon(widgets::disclosure_icon)
+                .show(ui, |ui| {
+                    for s in subagents {
+                        ui.horizontal_wrapped(|ui| {
+                            let (icon, col) = match s.finished_ok {
+                                None => ("loader", t.accent),
+                                Some(true) => ("check", t.success),
+                                Some(false) => ("triangle-alert", t.danger),
+                            };
+                            icons::show(ui, icon, theme::icon::SM, col);
+                            ui.label(RichText::new(&s.name).font(theme::semibold(theme::CAPTION)).color(t.text));
+                            widgets::pill(ui, &s.id, t.text_faint, t.raised);
+                            for sk in &s.skills {
+                                widgets::pill(ui, sk, t.accent_ink, t.accent_soft);
+                            }
+                            ui.label(RichText::new(&s.status).size(theme::CAPTION).color(col));
+                            if let Some(tool) = &s.tool {
+                                ui.label(RichText::new(tool).font(theme::mono(theme::TINY)).color(t.text_dim));
+                            }
+                        });
+                        if let Some(summary) = &s.summary {
+                            ui.add(egui::Label::new(RichText::new(summary).size(theme::TINY).color(t.text_dim)).wrap());
+                        }
+                    }
+                });
+        },
+    );
 }
 
 /// The side of a message's copy button.
@@ -583,12 +722,15 @@ fn item_ui(ui: &mut Ui, item: &ChatItem, beginner: bool, dense: bool, open: bool
             }
             evidence_ui::proof_card(ui, evidence, dense, open);
         }
-        ChatItem::Consent { call_id, title, explanation, answer, .. } => {
+        ChatItem::Consent { call_id, title, explanation, answer, subagent_id, .. } => {
             egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.5, t.warning)).corner_radius(t.r_lg()).inner_margin(theme::pad::CARD).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     icons::show(ui, "shield", theme::icon::LG, t.warning);
-                    ui.label(RichText::new(crate::i18n::trf("May I run \"{title}\"?", &[("title", title)])).font(theme::semibold(theme::BODY)));
+                    ui.label(RichText::new(trf("May I run \"{title}\"?", &[("title", title)])).font(theme::semibold(theme::BODY)));
+                    if let Some(sid) = subagent_id {
+                        widgets::pill(ui, &trf("Subagent: {id}", &[("id", sid)]), t.accent_ink, t.accent_soft);
+                    }
                 });
                 ui.label(RichText::new(explanation).color(t.text_dim));
                 ui.label(
@@ -622,13 +764,36 @@ fn item_ui(ui: &mut Ui, item: &ChatItem, beginner: bool, dense: bool, open: bool
                 }
             });
         }
+        ChatItem::Prompt { request_id, kind, title, message, options, default_option, subagent_id, response } => {
+            interactive_prompt_card(
+                ui,
+                request_id,
+                *kind,
+                title,
+                message,
+                options,
+                default_option.as_deref(),
+                subagent_id.as_deref(),
+                response.as_ref(),
+                actions,
+            );
+        }
+        ChatItem::Receipt(receipt) => {
+            delivery_receipt_card(ui, receipt);
+        }
+        ChatItem::Steering(text) => {
+            egui::Frame::new().fill(t.accent_soft).corner_radius(t.r_sm()).inner_margin(theme::pad::FIELD_COMPACT).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, "zap", theme::icon::SM, t.accent_ink);
+                    widgets::pill(ui, "Steering", t.accent_ink, t.card);
+                    ui.add(egui::Label::new(RichText::new(text).color(t.text)).wrap());
+                });
+            });
+        }
         ChatItem::Error { message, remediation, log } => {
-            egui::Frame::new()
-                .fill(t.card)
-                .stroke(egui::Stroke::new(1.0, t.danger.gamma_multiply(0.6)))
-                .corner_radius(t.r_lg())
-                .inner_margin(theme::pad::PANEL)
-                .show(ui, |ui| {
+            egui::Frame::new().stroke(egui::Stroke::new(1.0, t.danger.gamma_multiply(0.6))).corner_radius(t.r_lg()).inner_margin(theme::pad::PANEL).show(
+                ui,
+                |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         icons::show(ui, "triangle-alert", theme::icon::MD, t.danger);
@@ -642,7 +807,8 @@ fn item_ui(ui: &mut Ui, item: &ChatItem, beginner: bool, dense: bool, open: bool
                     {
                         actions.push(ChatAction::OpenLog(l.clone()));
                     }
-                });
+                },
+            );
         }
         ChatItem::AddBrain => {
             egui::Frame::new().fill(t.accent_soft).corner_radius(t.r_lg()).inner_margin(theme::pad::CARD).show(ui, |ui| {
@@ -664,6 +830,196 @@ fn item_ui(ui: &mut Ui, item: &ChatItem, beginner: bool, dense: bool, open: bool
             });
         }
     }
+}
+#[allow(clippy::too_many_arguments)]
+fn interactive_prompt_card(
+    ui: &mut Ui,
+    request_id: &str,
+    kind: PromptKind,
+    title: &str,
+    message: &str,
+    options: &[String],
+    default_option: Option<&str>,
+    subagent_id: Option<&str>,
+    response: Option<&PromptResponse>,
+    actions: &mut Vec<ChatAction>,
+) {
+    let t = Tokens::get(ui.ctx());
+    let border = if kind == PromptKind::Approval { t.warning } else { t.accent };
+    egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.5, border)).corner_radius(t.r_lg()).inner_margin(theme::pad::CARD).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            let icon = match kind {
+                PromptKind::Approval => "shield",
+                PromptKind::Choice => "list-tree",
+                PromptKind::Input => "message-square",
+            };
+            icons::show(ui, icon, theme::icon::LG, border);
+            ui.label(RichText::new(title).font(theme::semibold(theme::BODY)).color(t.text));
+            if let Some(sid) = subagent_id {
+                widgets::pill(ui, &trf("Subagent: {id}", &[("id", sid)]), t.accent_ink, t.accent_soft);
+            }
+        });
+        if !message.is_empty() {
+            ui.add(egui::Label::new(RichText::new(message).color(t.text_dim)).wrap());
+        }
+        ui.add_space(theme::space::SM);
+        if let Some(resp) = response {
+            let summary = if let Some(opt) = &resp.selected {
+                trf("Selected: {opt}", &[("opt", opt)])
+            } else if let Some(val) = &resp.text {
+                if resp.approved { trf("Submitted: {val}", &[("val", val)]) } else { trf("Denied: {val}", &[("val", val)]) }
+            } else if resp.approved {
+                tr("Approved.")
+            } else {
+                tr("Denied.")
+            };
+            ui.label(RichText::new(summary).color(t.text_faint).size(theme::CAPTION));
+            return;
+        }
+        match kind {
+            PromptKind::Approval => {
+                ui.horizontal(|ui| {
+                    if widgets::primary(ui, "Approve").clicked() {
+                        actions.push(ChatAction::Prompt(request_id.to_string(), PromptResponse::approve()));
+                    }
+                    if widgets::secondary(ui, None, "Deny").clicked() {
+                        actions.push(ChatAction::Prompt(request_id.to_string(), PromptResponse::deny("Denied by user")));
+                    }
+                    if widgets::secondary(ui, None, "Cancel").clicked() {
+                        actions.push(ChatAction::Prompt(request_id.to_string(), PromptResponse::deny("Cancelled")));
+                    }
+                });
+            }
+            PromptKind::Choice => {
+                let sel_id = ui.id().with(("prompt-choice", request_id));
+                let mut selected = ui
+                    .data(|d| d.get_temp::<String>(sel_id))
+                    .or_else(|| default_option.map(str::to_string))
+                    .or_else(|| options.first().cloned())
+                    .unwrap_or_default();
+                for opt in options {
+                    ui.radio_value(&mut selected, opt.clone(), opt);
+                }
+                ui.data_mut(|d| d.insert_temp(sel_id, selected.clone()));
+                ui.add_space(theme::space::XS);
+                ui.horizontal(|ui| {
+                    let ok = !selected.is_empty();
+                    if widgets::primary_icon(ui, Some("check"), "Submit choice", ok).clicked() && ok {
+                        actions.push(ChatAction::Prompt(request_id.to_string(), PromptResponse::choose(selected)));
+                    }
+                    if widgets::secondary(ui, None, "Cancel").clicked() {
+                        actions.push(ChatAction::Prompt(request_id.to_string(), PromptResponse::deny("Cancelled")));
+                    }
+                });
+            }
+            PromptKind::Input => {
+                let input_id = ui.id().with(("prompt-input", request_id));
+                let mut draft = ui.data(|d| d.get_temp::<String>(input_id)).or_else(|| default_option.map(str::to_string)).unwrap_or_default();
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut draft)
+                        .desired_width(ui.available_width())
+                        .hint_text(tr("Enter your response…"))
+                        .frame(widgets::text_field_frame_compact(&t)),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.data_mut(|d| d.insert_temp(input_id, draft.clone()));
+                ui.add_space(theme::space::XS);
+                ui.horizontal(|ui| {
+                    let ok = !draft.trim().is_empty();
+                    if (widgets::primary_icon(ui, Some("send"), "Submit", ok).clicked() || enter) && ok {
+                        actions.push(ChatAction::Prompt(
+                            request_id.to_string(),
+                            PromptResponse { approved: true, selected: None, text: Some(draft.trim().to_string()) },
+                        ));
+                    }
+                    if widgets::secondary(ui, None, "Cancel").clicked() {
+                        actions.push(ChatAction::Prompt(request_id.to_string(), PromptResponse::deny("Cancelled")));
+                    }
+                });
+            }
+        }
+    });
+}
+
+fn receipt_chip(ui: &mut Ui, icon: &str, label: &str, count: usize, fg: egui::Color32, t: &Tokens) {
+    egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::CHIP).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            icons::show(ui, icon, theme::icon::SM, fg);
+            ui.label(RichText::new(format!("{}: {count}", tr(label))).size(theme::TINY).color(fg));
+        });
+    });
+}
+
+fn delivery_receipt_card(ui: &mut Ui, r: &DeliveryReceipt) {
+    let t = Tokens::get(ui.ctx());
+    let acc = &r.acceptance;
+    let has_issues = !r.blocked.is_empty() || acc.missing > 0 || acc.drifted > 0;
+    let border = if has_issues {
+        t.warning
+    } else if r.workflow_bound {
+        t.success
+    } else {
+        t.card_border
+    };
+    egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, border)).corner_radius(t.r_lg()).inner_margin(theme::pad::PANEL).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, "clipboard-list", theme::icon::MD, border);
+            ui.label(RichText::new(tr("Delivery receipt")).font(theme::semibold(theme::SMALL)).color(t.text));
+            if !r.touched_workflow_ids.is_empty() {
+                widgets::pill(ui, &r.touched_workflow_ids.join(", "), t.text_faint, t.raised);
+            }
+            if !r.workflow_bound {
+                widgets::pill(ui, "Unbound", t.text_dim, t.raised);
+            }
+        });
+        if !r.summary.is_empty() {
+            ui.add(egui::Label::new(RichText::new(&r.summary).size(theme::CAPTION).color(t.text_dim)).wrap());
+        }
+        ui.add_space(theme::space::XS);
+        ui.horizontal_wrapped(|ui| {
+            receipt_chip(ui, "check", "Completed", r.completed.len(), t.success, &t);
+            receipt_chip(ui, "circle-help", "Pending", r.pending.len(), t.text_dim, &t);
+            receipt_chip(ui, "triangle-alert", "Blocked", r.blocked.len(), if r.blocked.is_empty() { t.text_faint } else { t.danger }, &t);
+            receipt_chip(ui, "circle-stop", "Abandoned", r.abandoned.len(), t.text_faint, &t);
+        });
+        ui.add_space(theme::space::XXS);
+        ui.horizontal_wrapped(|ui| {
+            receipt_chip(ui, "shield-check", "Satisfied", acc.satisfied, t.success, &t);
+            receipt_chip(ui, "circle-help", "Missing", acc.missing, if acc.missing > 0 { t.warning } else { t.text_faint }, &t);
+            receipt_chip(ui, "triangle-alert", "Drifted", acc.drifted, if acc.drifted > 0 { t.danger } else { t.text_faint }, &t);
+            receipt_chip(ui, "triangle-alert", "Proxy verified", acc.proxy_verified, if acc.proxy_verified > 0 { t.warning } else { t.text_faint }, &t);
+            receipt_chip(ui, "info", "Waived", acc.waived, t.accent_ink, &t);
+            receipt_chip(ui, "circle-help", "Unbound", acc.unbound, t.text_faint, &t);
+        });
+        egui::CollapsingHeader::new(RichText::new(tr("Acceptance details")).size(theme::CAPTION).color(t.accent_ink))
+            .id_salt(("receipt-details", &r.summary, r.touched_workflow_ids.len()))
+            .default_open(false)
+            .icon(widgets::disclosure_icon)
+            .show(ui, |ui| {
+                for item in &acc.items {
+                    let (icon, label, col) = match item.status {
+                        AcceptanceAuditStatus::Satisfied => ("check", "Satisfied", t.success),
+                        AcceptanceAuditStatus::Missing => ("circle-help", "Missing", t.warning),
+                        AcceptanceAuditStatus::Drifted => ("triangle-alert", "Drifted", t.danger),
+                        AcceptanceAuditStatus::ProxyVerified => ("triangle-alert", "Proxy verified", t.warning),
+                        AcceptanceAuditStatus::Waived => ("info", "Waived", t.accent_ink),
+                        AcceptanceAuditStatus::Unbound => ("circle-help", "Unbound", t.text_faint),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        icons::show(ui, icon, theme::icon::SM, col);
+                        widgets::pill(ui, label, col, t.raised);
+                        ui.label(RichText::new(&item.title).size(theme::CAPTION).color(t.text));
+                        ui.label(RichText::new(&item.reason).size(theme::TINY).color(t.text_dim));
+                    });
+                }
+                if let Some(path) = &r.receipt_path {
+                    ui.label(RichText::new(path.display().to_string()).font(theme::mono(theme::TINY)).color(t.text_faint));
+                }
+            });
+    });
 }
 
 /// Light Markdown (headings, bullets, code fences, **bold**) with glossary hovers when `glossary`.

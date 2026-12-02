@@ -217,8 +217,21 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                         Modal::Pin => crate::pins::pin_modal(app, ui, &mut close),
                         Modal::PinRename(root, id) => crate::pins::rename_modal(app, ui, root, *id, &mut close),
                         Modal::PinDelete(root, id) => crate::pins::delete_modal(app, ui, root, *id, &mut close),
+                        Modal::WorkflowWaive { workflow_id, criterion_id, title, subject } => {
+                            crate::workflow_ui::waive_modal(app, ui, workflow_id, criterion_id, title, subject, &mut close);
+                        }
+                        Modal::WorkflowDependencyApprove { workflow_id, dependency_id, name, kind, scope } => {
+                            crate::workflow_ui::dependency_approve_modal(
+                                app,
+                                ui,
+                                crate::workflow_ui::DepApproveTarget { workflow_id, dependency_id, name, kind, scope: *scope },
+                                &mut close,
+                            );
+                        }
+                        Modal::ProtectedArtifactClean { paths, protected_paths } => {
+                            crate::workflow_ui::protected_artifact_clean_modal(app, ui, paths, protected_paths, &mut close);
+                        }
                         Modal::About => {
-                            ui.label(theme::heading("Craft Anything", theme::SECTION));
                             ui.label(RichText::new(format!("{} {}", tr("Version"), env!("CARGO_PKG_VERSION"))).color(t.text_dim));
                             ui.add_space(theme::space::MD);
                             if widgets::primary(ui, "Close").clicked() {
@@ -240,8 +253,13 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
 /// The width a modal body asks for; the scroll area around it must reserve the same width.
 fn modal_width(modal: &Modal) -> f32 {
     match modal {
-        Modal::ExistingFiles | Modal::Pin => 560.0,
-        Modal::Engine(_) | Modal::Assets | Modal::Ghidra | Modal::NeedBuilder { .. } => 520.0,
+        Modal::ExistingFiles | Modal::Pin | Modal::ProtectedArtifactClean { .. } => 560.0,
+        Modal::Engine(_)
+        | Modal::Assets
+        | Modal::Ghidra
+        | Modal::NeedBuilder { .. }
+        | Modal::WorkflowWaive { .. }
+        | Modal::WorkflowDependencyApprove { .. } => 520.0,
         _ => 440.0,
     }
 }

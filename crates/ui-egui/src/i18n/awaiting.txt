@@ -149,3 +149,174 @@ Ghidra {version}: {path}, from {source}.
 Some searches didn't finish, so something may be missing: {searches}.
 coding agents other than OpenCode
 the server at {address}
+A written reason is required to approve a dependency for delivery.
+A written reason is required to waive an acceptance criterion.
+Acceptance details
+All kinds
+All sources
+Analyze Hermes, Unity IL2CPP, and Flutter Blutter runtimes
+Analyze with Unidbg / Triton
+Apply recovery
+Apply to chat
+Approval reason (required)
+Approve
+Approve dependency for delivery
+Approve for delivery
+Approve for delivery…
+Approved.
+Attempts {used}/{max}
+Audit
+Audit knowledge store
+Audit: {checked} checked · {stale} stale · {dups} duplicate groups
+Behavioral capability identification via Mandiant capa
+Bound
+Bounded symbolic recovery, handler slicing, path merge & dual verification
+Canonical radare2 / Rizin binary inspection
+Capabilities & Engines
+Cascade evidence refutation
+Check refutation cascade
+Clean selected artifacts…
+Clean workspace artifacts
+Clear selection
+Click to jump in Workbench; right-click to choose Disassembly, Pseudo-C or Hex
+Confirm and install
+Confirm artifact cleanup
+Confirm waiver
+Create a G0–G4 workflow through the agent or Command palette (core_workflow_create) to track gates, acceptance criteria and recovery plans.
+Create workflow
+Deep ELF inspection via LIEF (constructors, dynamic, relocations, address map)
+Deep-analyze with Agent
+Delete named artifacts
+Delivery receipt
+Denied.
+Denied: {val}
+Deny
+Dependencies (experiment vs delivery)
+Device-scoped Android app experiment & proxy capture lifecycle
+Diagnose recovery
+Disconnect
+Dismiss plan
+Dynamic instruction trace capture (QBDI / Frida Stalker)
+Dynamic sessions (Frida, CDP, DAP, IDA, Ghidra, Unidbg) appear here with live event streams and restore plans.
+ELF / Android .so memory dump & SoFixer structural repair
+Enter your response…
+Event stream
+Evidence:
+Execution binding
+Experiment approval never grants delivery authorization. Confirming below explicitly authorizes this dependency for Delivery scope (cannot override disallowed dependencies).
+Explain why this criterion is explicitly waived…
+Explain why this dependency is authorized for delivery…
+Failure attribution
+Fallback: {chain}
+Finite-vector differential algorithm verification
+Five-layer readiness across reverse-engineering scenarios. Select missing dependencies to preview an install plan before installing.
+Frida / JNI trace
+Generate Frida Hook / JNI trace
+HB #{n}
+Heartbeat
+Heartbeat runtime session
+Home / Rebuild
+I confirm deleting the exact protected paths listed above
+IDA Pro 4-layer backend status & headless idalib inspection
+Include expired
+Include stale
+Inspect Android package manifest, NSC & static JNI
+Inspect, diff, repack, resign & verify APK / Split APK artifacts
+Inspect, validate & guard-patch Dalvik DEX bytecode
+Inspect, validate, and diff binary samples with Kaitai Struct (.ksy)
+Install plan
+Knowledge
+Linked evidence
+List runtime sessions
+List workspace artifacts
+Manage knowledge lifecycle
+Mark audited stale records
+Mark expired
+Missing:
+Multi-backend deobfuscation (jadx / d810-ng / simplify / msynth / blackdex)
+Multi-step protocol state machine modeling, correlation extraction & replay
+Native debugger/decompiler MCP sessions (x64dbg / Ghidra / radare2)
+Native devirtualization & lifting (Mergen / NoVmp)
+Negative search scope
+No active workflow
+No dynamic events match the current filter.
+No matching knowledge
+No runtime sessions registered
+No tracked workspace artifacts yet.
+Note: install touches PATH or shell profile.
+Only the exact relative paths listed below will be deleted from .cany/artifacts/:
+Open in Disassembly
+Open in Hex
+Open in Pseudo-C
+Origin-allowlisted HTTP replay & differential response comparison
+Plan or apply step recovery
+Plan reverse-engineering tool installation
+Plan runtime session restore
+Prerequisites: {deps}
+Preview and apply verified JNI bindings to project / Ghidra
+Preview install plan
+Probe capabilities
+Promote verified knowledge
+Protected
+Protected artifacts require an explicit written reason and confirmation of every listed path.
+Proxy observation does not close the original acceptance criterion.
+Reactivate
+Reason (required)
+Reason for deleting protected artifacts…
+Record Evidence / Bind Workflow
+Record as Evidence / Bind Workflow
+Record workflow step
+Recovery plan
+Refresh capabilities
+Refresh sessions
+Refresh workflows
+Refutes / invalidates evidence
+Refutes {n}
+Register build lineage
+Register runtime session
+Register workspace artifact
+Repair stripped/unpacked DEX CodeItems
+Restore now
+Restore plan
+Run approved tool installation plan
+Runtime session events
+Runtime sessions
+Scope boundary: {boundary}
+Search
+Search DEX classes, methods, fields & call graphs (DexKit)
+Search keywords…
+Search knowledge
+Selected: {opt}
+Show reverse-engineering capabilities
+Show workflow
+Source evidence:
+Steer
+Steer running agent…
+Steering
+Steps & acceptance criteria
+Subagent: {id}
+Subagents ({running} running / {total} total)
+Subagents ({total})
+Submit
+Submit choice
+Submitted: {val}
+Target format (e.g. apk, elf, pe, web)…
+Timeout {s}s · last {ts}
+Trace Android JNI RegisterNatives via Frida
+Trace JNI APIs via embedded MIT jnitrace-engine
+Trace native functions with bounded decoding via Frida
+Triton symbolic trace replay (status / arch_info / replay)
+Unbound
+Unidbg / Triton replay
+Unidbg native emulation (status / scaffold / launch / call / stop)
+Unpack runtime DEX files via frida-dexdump
+VMProtect memory dump & IAT repair (Windows x64)
+Verified conclusions and workflow recovery patterns promoted from evidence appear here.
+Waive acceptance criterion
+Waiver reason: {reason}
+Waive…
+Waiving an acceptance criterion requires an explicit written reason and is recorded in the workflow audit log.
+Workspace artifacts
+by {id}
+{n} active
+{n} stale

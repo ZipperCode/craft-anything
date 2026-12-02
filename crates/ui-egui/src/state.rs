@@ -9,10 +9,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Simple-mode screens (Advanced mode is one workbench).
+/// Application screens: defaults to the reverse-engineering Workbench while keeping Home/Rebuild
+/// and Project views one click away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Screen {
-    #[default]
     Home,
     /// Questions about one opened target.
     Ask,
@@ -20,8 +20,9 @@ pub enum Screen {
     Project,
     /// A game's archives, and saving its pictures.
     GameFiles,
-    /// Advanced mode's workbench: every tool on the open target. Projects and their builds keep
-    /// their own screens beside it, so nothing being built goes out of sight.
+    /// Default reverse-engineering workbench: every tool, workflow, evidence, knowledge and
+    /// runtime session on the open target. Projects and their builds stay one click away.
+    #[default]
     Workbench,
 }
 
@@ -166,7 +167,28 @@ pub enum ChatItem {
         title: String,
         explanation: String,
         answer: Option<ConsentAnswer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
     },
+    /// Structured interactive prompt from the agent loop (`Conversation::answer_prompt`).
+    Prompt {
+        request_id: String,
+        kind: craft_anything_ai::PromptKind,
+        title: String,
+        message: String,
+        #[serde(default)]
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_option: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response: Option<craft_anything_ai::PromptResponse>,
+    },
+    /// Structured end-of-turn delivery reconciliation receipt.
+    Receipt(Box<craft_anything_ai::receipt::DeliveryReceipt>),
+    /// Mid-run steering guidance sent while the agent was busy.
+    Steering(String),
     Error {
         message: String,
         remediation: Option<String>,
@@ -176,6 +198,27 @@ pub enum ChatItem {
     },
     /// "Add a brain" and similar calls to action.
     AddBrain,
+}
+
+/// Live or finished subagent tracked in the Agent panel's collapsible progress bar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentTrack {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub task: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// `None` while running; `Some(true)` succeeded, `Some(false)` stopped/failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
 }
 
 /// A saved item attached to the next chat message: the record it's in and, when one was picked,
@@ -338,12 +381,15 @@ pub enum RightTab {
     Inspector,
     Evidence,
     Unknowns,
+    Workflow,
+    Knowledge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BottomTab {
     #[default]
     Agent,
+    Sessions,
     Jobs,
     Log,
     /// Each agent's raw stream (#547), when Settings shows it.
@@ -419,6 +465,26 @@ pub enum Modal {
     PinRename(PathBuf, u32),
     /// Remove a pin? (Its copy can't be brought back.)
     PinDelete(PathBuf, u32),
+    /// Explicitly waive a workflow acceptance criterion (reason required).
+    WorkflowWaive {
+        workflow_id: String,
+        criterion_id: String,
+        title: String,
+        subject: String,
+    },
+    /// Explicitly approve a workflow dependency for delivery scope (distinct from experiment scope).
+    WorkflowDependencyApprove {
+        workflow_id: String,
+        dependency_id: String,
+        name: String,
+        kind: String,
+        scope: craft_anything_engine::workflow::DependencyScope,
+    },
+    /// Confirm named-path deletion of workspace artifacts (listing every protected path explicitly).
+    ProtectedArtifactClean {
+        paths: Vec<String>,
+        protected_paths: Vec<String>,
+    },
 }
 
 /// The command palette.
@@ -528,6 +594,18 @@ pub struct UiState {
     /// The agent whose raw stream is showing; `None`: the newest.
     #[serde(skip)]
     pub raw_agent: Option<String>,
+    /// Mid-run steering draft typed while the agent is busy.
+    #[serde(default)]
+    pub steering_input: String,
+    /// Subagents observed in the active conversation.
+    #[serde(default)]
+    pub subagents: Vec<SubagentTrack>,
+    /// Pending offset to scroll the Hex view to (from Evidence locator jump).
+    #[serde(skip)]
+    pub hex_jump_offset: Option<u64>,
+    /// Selected byte offset in the Hex view (for reverse-engineering context actions).
+    #[serde(skip)]
+    pub hex_selected_offset: Option<u64>,
 }
 
 /// The Game files screen: a game's folder, its archives, the one open and its rows.
@@ -691,7 +769,7 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             detect_tab: None,
-            screen: Screen::Home,
+            screen: Screen::Workbench,
             first_run: FirstRunStep::Welcome,
             purpose: Purpose::OwnOrAuthorized,
             backend: None,
@@ -736,6 +814,10 @@ impl Default for UiState {
             show_raw: false,
             raw_hidden: Default::default(),
             raw_agent: None,
+            steering_input: String::new(),
+            subagents: Vec::new(),
+            hex_jump_offset: None,
+            hex_selected_offset: None,
         }
     }
 }
@@ -820,8 +902,8 @@ mod tests {
             title: "Run".into(),
             explanation: "x".into(),
             answer: Some(ConsentAnswer::Once),
+            subagent_id: None,
         });
-        s.lists.insert(RailKind::Strings, Fill::Unavailable("not yet".into()));
         let j = serde_json::to_string(&s).unwrap();
         let back: UiState = serde_json::from_str(&j).unwrap();
         assert_eq!(back, s);

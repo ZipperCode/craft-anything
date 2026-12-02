@@ -166,6 +166,28 @@ const ACTIONS: &[Action] = &[
     a("open_log",            "show a failure log in the system's text viewer", UiOnly("a native viewer; headless callers read the reported log file")),
     a("Palette",             "find a command or tool",                         UiOnly("a view; `commands` and `tool <id> --help` list the same tools")),
     a("Panels and screens",  "Home, Ask, Workbench, Settings, panels",         UiOnly("navigation")),
+
+    // ---- Reverse-engineering Workbench (Goal 8: Workflow, Knowledge, Sessions, Capabilities) -
+    a("refresh_workflows",          "list active G0-G4 workflows and tracked artifacts",         Tool(&["core_workflow_show", "project_artifact_list"])),
+    a("waive_workflow_acceptance",  "explicitly waive a workflow acceptance criterion with reason", Tool(&["core_workflow_acceptance_waive"])),
+    a("approve_workflow_dependency","explicitly approve a workflow dependency for delivery scope", Tool(&["core_workflow_dependency_approve"])),
+    a("cascade_workflow_refutation","re-evaluate workflow steps after refuting evidence",        Tool(&["core_workflow_refutation_cascade"])),
+    a("recover_workflow_step",      "diagnose or apply recovery for a failed workflow step",     Tool(&["core_workflow_step_recover"])),
+    a("clean_workspace_artifacts",  "delete explicit named relative paths under .cany/artifacts", Tool(&["project_artifact_clean"])),
+    a("search_knowledge",           "search verified conclusions and recovery patterns",         Tool(&["core_knowledge_search"])),
+    a("audit_knowledge",            "audit knowledge records for staleness and duplicates",      Tool(&["core_knowledge_audit"])),
+    a("manage_knowledge",           "expire, disable or reactivate a knowledge record",          Tool(&["core_knowledge_manage"])),
+    a("refresh_runtime_sessions",   "list registered dynamic runtime sessions and events",       Tool(&["runtime_session_list"])),
+    a("heartbeat_runtime_session",  "refresh heartbeat or disconnect a dynamic runtime session", Tool(&["runtime_session_heartbeat"])),
+    a("plan_runtime_session_restore","build a deterministic restore plan for a runtime session", Tool(&["runtime_session_restore_plan"])),
+    a("execute_runtime_session_restore","run a runtime session restore plan's tool",             Cli("tool <id>")),
+    a("refresh_capabilities",       "probe five-layer reverse-engineering capability readiness", Tool(&["setup_capabilities_show"])),
+    a("plan_capabilities_install",  "build a read-only install plan for missing dependencies",   Tool(&["setup_install_plan"])),
+    a("run_capabilities_install",   "execute a confirmed batch install plan for dependencies",   Tool(&["setup_install_run"])),
+    a("steer_conversation",         "send mid-run steering guidance to a running agent",         UiOnly("in-flight steering belongs to interactive conversation loops; headless callers send follow-up turns")),
+    a("answer_interactive_prompt",  "answer a structured interactive prompt from the agent",     UiOnly("interactive prompts belong to live UI conversations; headless callers pass parameters directly")),
+    a("jump_to_locator",            "jump the workbench center view to an evidence locator",     UiOnly("navigation inside the workbench center pane")),
+    a("trigger_re_quick_action",    "run a reverse-engineering context quick action on selection", Tool(&["core_finding_record", "core_hypothesis_record"])),
 ];
 
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.

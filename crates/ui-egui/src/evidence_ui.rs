@@ -1,14 +1,157 @@
 //! Evidence: proof cards ("Show me the proof"), a pretty JSON viewer and compact ledger rows.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
+use crate::state::CenterTab;
 use crate::theme::{self, Tokens, confidence_color};
 use crate::{icons, widgets};
-use craft_anything_engine::evidence::{CoverageStatus, Evidence};
+use craft_anything_engine::evidence::{AssuranceLevel, CoverageStatus, Evidence, ExecutionBinding, NegativeSearchScope, QuantitativeRatio};
 use egui::{Margin, RichText, Ui};
 use serde_json::Value;
 
+/// Parsed reverse-engineering locator extracted from an evidence location string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLocator {
+    pub raw: String,
+    pub module: Option<String>,
+    pub rva: Option<u64>,
+    pub static_va: Option<u64>,
+    pub file_offset: Option<u64>,
+}
+
+impl ParsedLocator {
+    /// Primary address formatted as `0x...` for disassembly/decompiler tools.
+    pub fn primary_address(&self) -> Option<String> {
+        self.static_va.or(self.rva).or(self.file_offset).map(|v| format!("0x{v:x}"))
+    }
+
+    /// Preferred numeric offset for Hex view navigation.
+    pub fn hex_offset(&self) -> Option<u64> {
+        self.file_offset.or(self.rva).or(self.static_va)
+    }
+}
+
+/// Interactive action triggered from an evidence proof card or ledger row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvidenceAction {
+    JumpToLocator { locator: ParsedLocator, tab: CenterTab },
+    SelectEvidence(String),
+}
+
+fn parse_hex_token(s: &str) -> Option<u64> {
+    let trimmed = s.trim().trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}'));
+    let hex = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))?;
+    if hex.is_empty() {
+        return None;
+    }
+    let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    if digits.is_empty() { None } else { u64::from_str_radix(&digits, 16).ok() }
+}
+
+/// Parse static addresses (`0x401000`, `static:0x401000`), module-relative RVAs (`libfoo.so+0x1234`),
+/// combined mappings (`libfoo.so+0x1234 -> static:0x401234`), or file offsets (`offset:0x80`).
+pub fn parse_locator(kind: &str, value: &str) -> Option<ParsedLocator> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut module = None;
+    let mut rva = None;
+    let mut static_va = None;
+    let mut file_offset = None;
+
+    // Combined form: `<module>+0x<RVA> -> static:0x<VA>` (or `→`)
+    let parts: Vec<&str> = raw.split("->").flat_map(|p| p.split('→')).map(str::trim).collect();
+    for part in parts {
+        if let Some(rest) = part.strip_prefix("static:").or_else(|| part.strip_prefix("va:"))
+            && let Some(va) = parse_hex_token(rest)
+        {
+            static_va = Some(va);
+            continue;
+        }
+        if let Some(rest) = part.strip_prefix("offset:").or_else(|| part.strip_prefix("file:"))
+            && let Some(off) = parse_hex_token(rest)
+        {
+            file_offset = Some(off);
+            continue;
+        }
+        if let Some((m, rhs)) = part.split_once('+')
+            && let Some(off) = parse_hex_token(rhs)
+        {
+            let m = m.trim();
+            if !m.is_empty() {
+                module = Some(m.to_string());
+            }
+            rva = Some(off);
+            continue;
+        }
+        if let Some(addr) = parse_hex_token(part) {
+            let k = kind.to_ascii_lowercase();
+            if k.contains("offset") || k.contains("byte") || k.contains("hex") {
+                file_offset.get_or_insert(addr);
+            } else {
+                static_va.get_or_insert(addr);
+            }
+            continue;
+        }
+        // Fallback: scan whitespace-separated tokens for `0x...`
+        for tok in part.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix("static:") {
+                if let Some(va) = parse_hex_token(rest) {
+                    static_va = Some(va);
+                }
+            } else if let Some((m, rhs)) = tok.split_once('+') {
+                if let Some(off) = parse_hex_token(rhs) {
+                    if !m.is_empty() {
+                        module.get_or_insert_with(|| m.to_string());
+                    }
+                    rva.get_or_insert(off);
+                }
+            } else if let Some(addr) = parse_hex_token(tok) {
+                let k = kind.to_ascii_lowercase();
+                if k.contains("offset") || k.contains("byte") || k.contains("hex") {
+                    file_offset.get_or_insert(addr);
+                } else {
+                    static_va.get_or_insert(addr);
+                }
+            }
+        }
+    }
+
+    if static_va.is_none() && rva.is_none() && file_offset.is_none() {
+        return None;
+    }
+    Some(ParsedLocator { raw: raw.to_string(), module, rva, static_va, file_offset })
+}
+
+/// Accessible icon + text + colour for an `AssuranceLevel`.
+pub fn assurance_meta(level: AssuranceLevel, t: &Tokens) -> (&'static str, &'static str, egui::Color32) {
+    match level {
+        AssuranceLevel::StaticCandidate => ("search", "Static candidate", t.text_dim),
+        AssuranceLevel::DynamicCallObservation => ("activity", "Dynamic call observation", t.accent_ink),
+        AssuranceLevel::AlgorithmRecovery => ("cpu", "Algorithm recovery", t.warning),
+        AssuranceLevel::IndependentReproduction => ("shield-check", "Independent reproduction", t.success),
+    }
+}
+
+fn badge_chip(ui: &mut Ui, icon: &str, label: &str, fg: egui::Color32, t: &Tokens) {
+    egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::CHIP).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::space::XS;
+            icons::show(ui, icon, theme::icon::SM, fg);
+            ui.label(RichText::new(tr(label)).size(theme::TINY).color(fg));
+        });
+    });
+}
+
 /// A proof card: summary + confidence up top, the details behind an expander.
 pub fn proof_card(ui: &mut Ui, e: &Evidence, dense: bool, open: bool) {
+    let _ = proof_card_with_actions(ui, e, dense, open, None);
+}
+
+/// Interactive proof card that also renders AssuranceLevel, ExecutionBinding, refutations/links,
+/// and clickable address locators that jump into Disassembly / Pseudo-C / Hex.
+pub fn proof_card_with_actions(ui: &mut Ui, e: &Evidence, dense: bool, open: bool, invalidated_by: Option<&str>) -> Option<EvidenceAction> {
+    let mut action = None;
     let t = Tokens::get(ui.ctx());
     let col = confidence_color(Some(e.confidence));
     let frame = egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.card_border)).corner_radius(t.r_lg()).inner_margin(Margin::same(if dense {
@@ -21,8 +164,19 @@ pub fn proof_card(ui: &mut Ui, e: &Evidence, dense: bool, open: bool) {
         // A thin confidence stripe on the left edge.
         let r = ui.max_rect();
         ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() - 8.0, r.top() + 2.0), egui::pos2(r.left() - 5.0, r.bottom() - 2.0)), 2.0, col);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             widgets::confidence_badge(ui, Some(e.confidence));
+            if let Some(level) = e.assurance_level {
+                let (icon, label, col) = assurance_meta(level, &t);
+                badge_chip(ui, icon, label, col, &t);
+            }
+            if let Some(by) = invalidated_by {
+                let short = by.get(..14).unwrap_or(by);
+                badge_chip(ui, "triangle-alert", "Invalidated", t.danger, &t);
+                if widgets::link_text(ui, RichText::new(trf("by {id}", &[("id", short)])).font(theme::mono(theme::TINY))).clicked() {
+                    action = Some(EvidenceAction::SelectEvidence(by.to_string()));
+                }
+            }
             ui.label(RichText::new(nice_operation(&e.operation)).font(theme::medium(theme::CAPTION)).color(t.text_dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if e.environment.clean_room {
@@ -42,12 +196,52 @@ pub fn proof_card(ui: &mut Ui, e: &Evidence, dense: bool, open: bool) {
             .default_open(open)
             .icon(widgets::disclosure_icon)
             .show(ui, |ui| {
-                details(ui, e, &t);
+                if let Some(a) = details(ui, e, &t) {
+                    action = Some(a);
+                }
             });
     });
+    action
 }
 
-fn details(ui: &mut Ui, e: &Evidence, t: &Tokens) {
+fn details(ui: &mut Ui, e: &Evidence, t: &Tokens) -> Option<EvidenceAction> {
+    let mut action = None;
+    if let Some(binding) = &e.execution_binding {
+        render_execution_binding(ui, binding, t);
+        ui.add_space(theme::space::SM);
+    }
+    if let Some(ratio) = &e.quantitative_ratio {
+        render_quantitative_ratio(ui, ratio, t);
+        ui.add_space(theme::space::SM);
+    }
+    if let Some(scope) = &e.negative_search_scope {
+        render_negative_scope(ui, scope, t);
+        ui.add_space(theme::space::SM);
+    }
+    if !e.invalidates_conclusions.is_empty() {
+        widgets::caption(ui, "Refutes / invalidates evidence");
+        ui.horizontal_wrapped(|ui| {
+            for id in &e.invalidates_conclusions {
+                let short = id.get(..18).unwrap_or(id);
+                if widgets::link_text(ui, RichText::new(format!("! {short}")).font(theme::mono(theme::CAPTION)).color(t.danger)).clicked() {
+                    action = Some(EvidenceAction::SelectEvidence(id.clone()));
+                }
+            }
+        });
+        ui.add_space(theme::space::SM);
+    }
+    if !e.links.is_empty() {
+        widgets::caption(ui, "Linked evidence");
+        ui.horizontal_wrapped(|ui| {
+            for id in &e.links {
+                let short = id.get(..18).unwrap_or(id);
+                if widgets::link_text(ui, RichText::new(short).font(theme::mono(theme::CAPTION))).clicked() {
+                    action = Some(EvidenceAction::SelectEvidence(id.clone()));
+                }
+            }
+        });
+        ui.add_space(theme::space::SM);
+    }
     if !e.locations.is_empty() {
         widgets::caption(ui, "Where we found it");
         ui.horizontal_wrapped(|ui| {
@@ -56,9 +250,37 @@ fn details(ui: &mut Ui, e: &Evidence, t: &Tokens) {
                     Some(lbl) => format!("{lbl}  {}", l.value),
                     None => l.value.clone(),
                 };
-                egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::CHIP).show(ui, |ui| {
-                    ui.label(RichText::new(text).font(theme::mono(theme::CAPTION)).color(t.text)).on_hover_text(&l.kind);
-                });
+                if let Some(loc) = parse_locator(&l.kind, &l.value) {
+                    let preferred = if loc.static_va.is_some() || loc.rva.is_some() { CenterTab::Disassembly } else { CenterTab::Hex };
+                    let resp = ui
+                        .add(
+                            egui::Button::new(RichText::new(&text).font(theme::mono(theme::CAPTION)).color(t.accent_ink))
+                                .fill(t.raised)
+                                .corner_radius(t.r_sm()),
+                        )
+                        .on_hover_text(tr("Click to jump in Workbench; right-click to choose Disassembly, Pseudo-C or Hex"));
+                    if resp.clicked() {
+                        action = Some(EvidenceAction::JumpToLocator { locator: loc.clone(), tab: preferred });
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(tr("Open in Disassembly")).clicked() {
+                            action = Some(EvidenceAction::JumpToLocator { locator: loc.clone(), tab: CenterTab::Disassembly });
+                            ui.close();
+                        }
+                        if ui.button(tr("Open in Pseudo-C")).clicked() {
+                            action = Some(EvidenceAction::JumpToLocator { locator: loc.clone(), tab: CenterTab::PseudoC });
+                            ui.close();
+                        }
+                        if ui.button(tr("Open in Hex")).clicked() {
+                            action = Some(EvidenceAction::JumpToLocator { locator: loc.clone(), tab: CenterTab::Hex });
+                            ui.close();
+                        }
+                    });
+                } else {
+                    egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::CHIP).show(ui, |ui| {
+                        ui.label(RichText::new(text).font(theme::mono(theme::CAPTION)).color(t.text)).on_hover_text(&l.kind);
+                    });
+                }
             }
             if e.locations.len() > 40 {
                 ui.label(RichText::new(format!("+{}", e.locations.len() - 40)).color(t.text_faint));
@@ -115,6 +337,57 @@ fn details(ui: &mut Ui, e: &Evidence, t: &Tokens) {
                 json_tree(ui, "result", &e.result, 0);
             });
         });
+    action
+}
+
+fn render_execution_binding(ui: &mut Ui, b: &ExecutionBinding, t: &Tokens) {
+    widgets::caption(ui, "Execution binding");
+    egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::FIELD_COMPACT).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            if let Some(os) = &b.os {
+                widgets::pill(ui, os, t.accent_ink, t.card);
+            }
+            if let Some(abi) = &b.device_abi {
+                widgets::pill(ui, abi, t.text_dim, t.card);
+            }
+            if let Some(pid) = b.pid {
+                widgets::pill(ui, &format!("PID {pid}"), t.text_dim, t.card);
+            }
+        });
+        if let Some(sha) = &b.artifact_sha256 {
+            ui.label(RichText::new(format!("SHA-256: {}", sha.get(..16).unwrap_or(sha))).font(theme::mono(theme::TINY)).color(t.text_faint));
+        }
+        if let Some(win) = &b.window {
+            let start = win.started_at.as_deref().unwrap_or("start");
+            let end = win.ended_at.as_deref().unwrap_or("active");
+            ui.label(RichText::new(format!("{start} -> {end}")).font(theme::mono(theme::TINY)).color(t.text_faint));
+        }
+    });
+}
+
+fn render_quantitative_ratio(ui: &mut Ui, r: &QuantitativeRatio, t: &Tokens) {
+    let pct = r.ratio() * 100.0;
+    ui.horizontal_wrapped(|ui| {
+        let unit = r.unit_description.as_deref().unwrap_or("Verified units");
+        badge_chip(ui, "gauge", unit, t.accent_ink, t);
+        ui.label(RichText::new(format!("{}/{} ({pct:.1}%)", r.verified_units, r.total_required_units)).font(theme::mono(theme::CAPTION)).color(t.text));
+    });
+}
+
+fn render_negative_scope(ui: &mut Ui, s: &NegativeSearchScope, t: &Tokens) {
+    widgets::caption(ui, "Negative search scope");
+    ui.add(egui::Label::new(RichText::new(format!("{} · {}", s.search_target, s.query)).font(theme::mono(theme::TINY)).color(t.text_dim)).wrap());
+    if let Some(boundary) = &s.scope_boundary {
+        ui.add(
+            egui::Label::new(RichText::new(trf("Scope boundary: {boundary}", &[("boundary", boundary)])).size(theme::TINY).color(if s.is_exhaustive {
+                t.success
+            } else {
+                t.warning
+            }))
+            .wrap(),
+        );
+    }
 }
 
 /// `native_strings_browse` → "Native strings browse".
@@ -202,10 +475,16 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 /// A compact ledger row; returns true when clicked.
 pub fn ledger_row(ui: &mut Ui, e: &Evidence, selected: bool) -> bool {
+    ledger_row_with_status(ui, e, selected, None)
+}
+
+/// Compact ledger row showing AssuranceLevel, ExecutionBinding tag, refutation count, and invalidation warning.
+pub fn ledger_row_with_status(ui: &mut Ui, e: &Evidence, selected: bool, invalidated_by: Option<&str>) -> bool {
     let t = Tokens::get(ui.ctx());
     let col = confidence_color(Some(e.confidence));
     let resp = egui::Frame::new()
         .fill(if selected { t.accent_soft } else { t.card })
+        .stroke(if invalidated_by.is_some() { egui::Stroke::new(1.0, t.danger) } else { egui::Stroke::NONE })
         .corner_radius(t.r_sm())
         .inner_margin(theme::pad::FIELD_COMPACT)
         .show(ui, |ui| {
@@ -218,6 +497,23 @@ pub fn ledger_row(ui: &mut Ui, e: &Evidence, selected: bool) -> bool {
                     ui.label(RichText::new(tr(crate::theme::confidence_label(Some(e.confidence)))).size(theme::TINY).color(col));
                 });
             });
+            if e.assurance_level.is_some() || invalidated_by.is_some() || !e.invalidates_conclusions.is_empty() || e.execution_binding.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(level) = e.assurance_level {
+                        let (icon, label, c) = assurance_meta(level, &t);
+                        badge_chip(ui, icon, label, c, &t);
+                    }
+                    if invalidated_by.is_some() {
+                        badge_chip(ui, "triangle-alert", "Invalidated", t.danger, &t);
+                    }
+                    if !e.invalidates_conclusions.is_empty() {
+                        widgets::pill(ui, &trf("Refutes {n}", &[("n", &e.invalidates_conclusions.len().to_string())]), t.warning, t.raised);
+                    }
+                    if e.execution_binding.is_some() {
+                        widgets::pill(ui, "Bound", t.accent_ink, t.raised);
+                    }
+                });
+            }
             ui.add(
                 egui::Label::new(
                     RichText::new(truncate(&e.summary, 160)).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION))).color(t.text_dim),
@@ -242,5 +538,23 @@ mod tests {
         assert_eq!(nice_operation("native_strings_browse"), "Native strings browse");
         assert_eq!(nice_operation(""), "");
         assert_eq!(truncate("héllo", 2), "hé…");
+    }
+
+    #[test]
+    fn parses_static_and_module_rva_locators() {
+        let both = parse_locator("address", "libnative.so+0x1234 -> static:0x401234").expect("combined locator");
+        assert_eq!(both.module.as_deref(), Some("libnative.so"));
+        assert_eq!(both.rva, Some(0x1234));
+        assert_eq!(both.static_va, Some(0x401234));
+        assert_eq!(both.primary_address().as_deref(), Some("0x401234"));
+
+        let va = parse_locator("address", "0x401000").expect("plain va");
+        assert_eq!(va.static_va, Some(0x401000));
+
+        let off = parse_locator("file_offset", "offset:0x80").expect("file offset");
+        assert_eq!(off.file_offset, Some(0x80));
+        assert_eq!(off.hex_offset(), Some(0x80));
+
+        assert!(parse_locator("symbol", "main").is_none());
     }
 }

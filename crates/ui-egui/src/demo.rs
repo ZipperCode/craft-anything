@@ -174,6 +174,7 @@ pub fn fill_ask(app: &mut CraftApp) {
         title: "Watch it run".into(),
         explanation: "To be certain, I'd run the calculator in a sandbox and press % once while watching.".into(),
         answer: None,
+        subagent_id: None,
     });
 }
 

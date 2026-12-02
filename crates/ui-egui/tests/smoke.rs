@@ -19,6 +19,12 @@ fn harness_sized(size: egui::Vec2, make: impl FnOnce() -> CraftApp + 'static) ->
     })
 }
 
+fn home_app() -> CraftApp {
+    let mut a = demo::app(demo::engine(Mode::Beginner, true));
+    a.state.screen = Screen::Home;
+    a
+}
+
 fn painted_draft(h: &Harness<'static, CraftApp>, draft: &str) -> (egui::Rect, egui::Rect) {
     h.output()
         .shapes
@@ -105,6 +111,9 @@ fn first_run_walks_through_four_screens() {
     h.get_by_label("Let's go").click();
     h.run_steps(4);
     assert!(h.state().settings.first_run_done);
+    assert_eq!(h.state().state.screen, Screen::Workbench);
+    h.get_by_label("Home / Rebuild").click();
+    h.run_steps(3);
     assert_eq!(h.state().state.screen, Screen::Home);
     h.get_by_label("Just look inside");
 }
@@ -235,7 +244,7 @@ fn first_run_continue_is_reachable_at_the_smallest_window() {
 
 #[test]
 fn simple_title_bar_keeps_only_the_essentials() {
-    let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
+    let mut h = harness(home_app);
     h.run_steps(3);
     // The title bar has no mode switch in Simple mode: the only one is on Make, beside the ways in.
     let door = h.get_by_label("Make my own version").rect().center().y;
@@ -260,7 +269,7 @@ fn make_offers_the_ai_that_takes_a_games_files_out_in_deep_mode() {
     let app = move |deep: bool| {
         let game = game.clone();
         move || {
-            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            let mut a = home_app();
             let local = BackendConfig {
                 name: "Local model".into(),
                 kind: BackendKind::OpenaiCompatible,
@@ -335,7 +344,7 @@ fn a_game_is_built_with_its_engine_and_a_missing_engine_is_got_first() {
     std::fs::create_dir_all(&game).unwrap();
     // Tall enough to show Start below the Clean room / Deep, engine and asset choices.
     let mut h = harness_sized(egui::vec2(1280.0, 1120.0), move || {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         demo::fill_projects(&mut a);
         a.state.make.target = TargetRef::Local { path: game };
         a.state.make.game = true;
@@ -375,7 +384,7 @@ fn turning_on_generated_assets_without_a_fal_key_asks_for_one() {
     let game = d.path().join("game");
     std::fs::create_dir_all(&game).unwrap();
     let mut h = harness_sized(egui::vec2(1280.0, 1000.0), move || {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         demo::fill_projects(&mut a);
         a.state.make.target = TargetRef::Local { path: game };
         a.state.make.game = true;
@@ -689,7 +698,7 @@ fn deep_mode_without_ghidra_asks_to_get_it_before_using_it() {
     std::fs::create_dir_all(&game).unwrap();
     // Tall enough to show Start below the Clean room / Deep, engine and asset choices.
     let mut h = harness_sized(egui::vec2(1280.0, 1120.0), move || {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         demo::fill_projects(&mut a);
         // An empty engine store, and nowhere else looked in: no Ghidra here, whatever this
         // computer has installed otherwise (a Homebrew copy on the developer's Mac, say).
@@ -944,7 +953,7 @@ fn a_long_plan_scrolls_and_its_divider_sets_its_height() {
 #[test]
 fn the_sidebar_lists_projects_and_moves_between_them() {
     let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         demo::fill_projects(&mut a);
         a
     });
@@ -1129,7 +1138,7 @@ fn pictures_of_the_original_go_with_the_draft_then_into_the_project() {
     let notes = d.path().join("notes.txt");
     std::fs::write(&notes, "x").unwrap();
 
-    let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
+    let mut h = harness(home_app);
     h.run_steps(3);
     // "Start fresh" is picked: the request box offers pictures (not for websites).
     h.get_by_label("Add pictures of the original (optional: screenshots help it look right)");
@@ -1546,7 +1555,7 @@ fn a_long_answer_scrolls_with_the_conversation_and_comes_back_after_a_restart() 
 
 #[test]
 fn website_choice_stays_picked_while_the_address_is_empty() {
-    let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
+    let mut h = harness(home_app);
     h.run_steps(3);
     h.get_by_label("A website").click();
     // Several frames: the field used to vanish on the frame after the click.
@@ -1577,7 +1586,7 @@ fn a_website_is_signed_in_to_from_make() {
     let store = tempfile::tempdir().unwrap();
     let store_dir = store.path().to_path_buf();
     let mut h = harness(move || {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         // No browser here: only the path set (not there) and an empty engine store are looked at,
         // so the sign-in fails at once, as on a computer without one, and no window opens. The
         // app hands its settings to the session, so both get them.
@@ -1666,7 +1675,9 @@ fn make_says_a_sign_in_is_saved_and_forgets_it() {
             std::fs::write(saved.join("sign-in.json"), serde_json::json!({"version": 1, "site": key, "saved_at": 1}).to_string()).unwrap();
             assert!(site_sign_in::saved(&session, &key).is_some(), "the fixture must look like a saved sign-in");
         }
-        demo::app(engine)
+        let mut a = demo::app(engine);
+        a.state.screen = Screen::Home;
+        a
     });
     h.run_steps(3);
     // Only the request names the site: nothing picked, nothing typed.
@@ -1702,7 +1713,7 @@ fn make_says_a_sign_in_is_saved_and_forgets_it() {
 #[test]
 fn the_make_card_switches_simple_and_advanced_and_keeps_the_draft() {
     let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         a.state.make.request = "a calculator".into();
         a
     });
@@ -1727,7 +1738,7 @@ fn the_make_card_switches_simple_and_advanced_and_keeps_the_draft() {
 #[test]
 fn the_make_mode_switch_stays_inside_the_narrowest_window() {
     // The app's smallest window (main.rs): the switch moves under the ways in instead of off the edge.
-    let mut h = harness_sized(egui::vec2(760.0, 520.0), || demo::app(demo::engine(Mode::Beginner, true)));
+    let mut h = harness_sized(egui::vec2(760.0, 520.0), home_app);
     h.run_steps(3);
     let door = h.get_by_label("Just look inside").rect();
     let advanced = h.get_by_label("Advanced").rect();
@@ -1738,7 +1749,7 @@ fn the_make_mode_switch_stays_inside_the_narrowest_window() {
     // down sooner), not a fixed width. At every width it's beside the ways in or below them,
     // never over them, and inside the window.
     for width in [1600.0, 1280.0, 1100.0, 1000.0, 900.0] {
-        let mut h = harness_sized(egui::vec2(width, 820.0), || demo::app(demo::engine(Mode::Beginner, true)));
+        let mut h = harness_sized(egui::vec2(width, 820.0), home_app);
         h.run_steps(3);
         let door = h.get_by_label("Just look inside").rect();
         let (simple, advanced) = (h.get_by_label("Simple").rect(), h.get_by_label("Advanced").rect());
@@ -2077,7 +2088,7 @@ fn opening_a_missing_file_is_a_calm_error() {
 #[test]
 fn clean_room_asks_for_deep_mode_instead_of_opening_a_file() {
     use craft_anything_ui_egui::state::Modal;
-    let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
+    let mut h = harness(home_app);
     h.run_steps(2);
     h.state_mut().open_path(std::path::PathBuf::from("/samples/tool.exe"));
     assert!(wait(&mut h, |a| a.state.modal == Some(Modal::DeepMode)), "Clean room never opens the original");
@@ -2948,7 +2959,7 @@ fn ui_scale_settings_have_a_keyboard_reachable_reset() {
     let size = egui::vec2(760.0, 520.0) / 1.5;
     let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
         CraftApp::setup_context(&cc.egui_ctx);
-        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        let mut app = home_app();
         app.settings.ui_scale = Some(1.5);
         app.state.settings_open = true;
         app.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::General;
@@ -3304,6 +3315,7 @@ fn stand_in_app(projects: std::path::PathBuf, runs: &craft_anything_ai::rebuild:
     cfg.upsert(BackendEntry { config: agent, options: BackendOptions::default() });
     engine.session().settings.ai = cfg.to_table().unwrap();
     let mut app = demo::app(engine);
+    app.state.screen = Screen::Home;
     // The hub keeps its own settings file: a role save that runs while the session is busy reads
     // it, so the AIs the session has must be there too (#2556).
     app.hub.save_config(&cfg).unwrap();
@@ -3874,7 +3886,7 @@ fn ghidras_memory_is_automatic_until_the_person_sets_it() {
 #[test]
 fn the_front_door_makes_something_or_just_looks_inside() {
     use craft_anything_ui_egui::state::Modal;
-    let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
+    let mut h = harness(home_app);
     h.run_steps(3);
     h.get_by_label("What do you want to make?");
     h.get_by_label("Just look inside").click();
@@ -3909,7 +3921,7 @@ fn the_front_door_makes_something_or_just_looks_inside() {
 
 #[test]
 fn new_project_does_not_shift_when_its_scrollbar_is_not_needed() {
-    let mut h = harness_sized(egui::vec2(1000.0, 700.0), || demo::app(demo::engine(Mode::Beginner, true)));
+    let mut h = harness_sized(egui::vec2(1000.0, 700.0), home_app);
     h.run_steps(3);
     let make_left = h.get_by_label("What do you want to make?").rect().left();
     assert!(
@@ -4356,7 +4368,7 @@ fn work_on_my_project_builds_with_the_engine_its_folder_uses() {
     let mine = tempfile::tempdir().unwrap();
     std::fs::write(mine.path().join("project.godot"), "").unwrap();
     let mut h = harness_sized(egui::vec2(1280.0, 1120.0), || {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         a.game_engines = Some(Inventory::default());
         a
     });
@@ -4529,7 +4541,7 @@ fn make_says_who_builds_and_a_picked_builder_stays_with_the_project() {
 #[test]
 fn a_turned_off_make_choice_says_who_builds_instead() {
     let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         a.backends.push(BackendConfig {
             name: "Off".into(),
             kind: BackendKind::Anthropic,
@@ -4583,7 +4595,7 @@ fn a_turned_off_or_removed_saved_builder_says_who_builds_instead() {
 fn with_nothing_to_build_with_start_offers_what_was_found_instead_of_a_dead_end() {
     use craft_anything_ui_egui::state::Modal;
     let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         a.backends.clear();
         a.detected = Some(Vec::new());
         a
@@ -4972,7 +4984,7 @@ fn start_is_in_view_at_a_common_window_height() {
     use craft_anything_engine::workspace::TargetRef;
     for app_target in [false, true] {
         let mut h = harness_sized(egui::vec2(1280.0, 900.0), move || {
-            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            let mut a = home_app();
             if app_target {
                 // An app to recreate adds the Clean room / Deep choice.
                 a.state.make.target = TargetRef::Local { path: std::path::PathBuf::from("/samples/calculator") };
@@ -5068,7 +5080,7 @@ fn closing_the_ghidra_question_means_the_project_doesnt_start_later() {
 #[test]
 fn a_project_that_needs_you_says_so_in_the_sidebar() {
     let mut h = harness(|| {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         demo::fill_projects(&mut a);
         let root = a.projects.iter().find(|w| w.manifest.name == "Snake").unwrap().root.clone();
         a.asking.insert(root);
@@ -5379,7 +5391,7 @@ fn a_very_long_app_file_name_keeps_start_inside_the_window() {
     let name = format!("{}.apk", "com.example.some-very-long-apkmirror-name-".repeat(5));
     let path = std::path::PathBuf::from(name);
     let mut h = harness(move || {
-        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let mut a = home_app();
         demo::fill_projects(&mut a);
         a.state.make.target = TargetRef::Local { path };
         a.state.make.game = false;

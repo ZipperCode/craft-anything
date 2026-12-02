@@ -575,12 +575,114 @@ fn center(app: &mut CraftApp, ui: &mut Ui) {
             return;
         }
         let tab = app.state.center;
+        if matches!(tab, CenterTab::Disassembly | CenterTab::PseudoC | CenterTab::Hex | CenterTab::Graph | CenterTab::Network) {
+            re_quick_actions_bar(app, ui, tab);
+            ui.add_space(theme::space::XS);
+        }
         match tab {
             CenterTab::Result => result_view(app, ui),
             CenterTab::Hex if !matches!(app.state.views.get(&tab), Some(Fill::Ready(_) | Fill::Value(_) | Fill::Loading)) => hex_view(app, ui),
             _ => tool_view(app, ui, tab),
         }
     });
+}
+
+/// Reverse-engineering quick actions triggered from the center toolbar or view context menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReQuickAction {
+    DeepAnalyze,
+    FridaHook,
+    UnidbgTriton,
+    RecordEvidenceBindWorkflow,
+}
+
+/// Target & selection coordinates automatically injected into reverse-engineering actions.
+#[derive(Debug, Clone, Default)]
+pub struct ReActionContext {
+    pub target_name: String,
+    pub target_sha256: String,
+    pub symbol: Option<String>,
+    pub address: Option<String>,
+    pub tab: CenterTab,
+    pub evidence_id: Option<String>,
+}
+
+impl ReActionContext {
+    fn label(&self) -> String {
+        match (&self.symbol, &self.address) {
+            (Some(sym), Some(addr)) => format!("{sym} @ {addr}"),
+            (Some(sym), None) => sym.clone(),
+            (None, Some(addr)) => addr.clone(),
+            (None, None) => self.target_name.clone(),
+        }
+    }
+}
+
+fn active_re_context(app: &CraftApp, tab: CenterTab, override_addr: Option<String>, override_sym: Option<String>) -> ReActionContext {
+    let (target_name, target_sha256) =
+        app.view.active_target().map(|t| (t.name.clone(), t.sha256.clone())).unwrap_or_else(|| ("active target".into(), String::new()));
+    let symbol = override_sym.or_else(|| app.state.selection.as_ref().and_then(row_name));
+    let address = override_addr
+        .or_else(|| (tab == CenterTab::Hex).then(|| app.state.hex_selected_offset.map(|o| format!("0x{o:x}"))).flatten())
+        .or_else(|| app.state.selection.as_ref().and_then(row_address));
+    let evidence_id = match app.state.views.get(&tab) {
+        Some(Fill::Ready(e)) => Some(e.id.clone()),
+        _ => app.state.selected_evidence.clone().or_else(|| app.view.ledger.first().map(|e| e.id.clone())),
+    };
+    ReActionContext { target_name, target_sha256, symbol, address, tab, evidence_id }
+}
+
+fn re_quick_actions_bar(app: &mut CraftApp, ui: &mut Ui, tab: CenterTab) {
+    let t = Tokens::get(ui.ctx());
+    let ctx = active_re_context(app, tab, None, None);
+    let mut picked = None;
+    egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::FIELD_COMPACT).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(ctx.label()).font(theme::mono(theme::TINY)).color(t.accent_ink));
+            if !ctx.target_sha256.is_empty() {
+                ui.label(
+                    RichText::new(format!("sha256:{}", ctx.target_sha256.get(..12).unwrap_or(&ctx.target_sha256)))
+                        .font(theme::mono(theme::TINY))
+                        .color(t.text_faint),
+                );
+            }
+            if widgets::secondary(ui, Some("bot"), "Deep-analyze with Agent").clicked() {
+                picked = Some(ReQuickAction::DeepAnalyze);
+            }
+            if widgets::secondary(ui, Some("radar"), "Frida / JNI trace").clicked() {
+                picked = Some(ReQuickAction::FridaHook);
+            }
+            if widgets::secondary(ui, Some("cpu"), "Unidbg / Triton replay").clicked() {
+                picked = Some(ReQuickAction::UnidbgTriton);
+            }
+            if widgets::secondary(ui, Some("shield-check"), "Record Evidence / Bind Workflow").clicked() {
+                picked = Some(ReQuickAction::RecordEvidenceBindWorkflow);
+            }
+        });
+    });
+    if let Some(action) = picked {
+        app.trigger_re_quick_action(action, ctx);
+    }
+}
+
+fn re_context_menu(ui: &mut Ui, picked: &mut Option<ReQuickAction>) {
+    if ui.button(tr("Deep-analyze with Agent")).clicked() {
+        *picked = Some(ReQuickAction::DeepAnalyze);
+        ui.close();
+    }
+    if ui.button(tr("Generate Frida Hook / JNI trace")).clicked() {
+        *picked = Some(ReQuickAction::FridaHook);
+        ui.close();
+    }
+    if ui.button(tr("Analyze with Unidbg / Triton")).clicked() {
+        *picked = Some(ReQuickAction::UnidbgTriton);
+        ui.close();
+    }
+    if ui.button(tr("Record as Evidence / Bind Workflow")).clicked() {
+        *picked = Some(ReQuickAction::RecordEvidenceBindWorkflow);
+        ui.close();
+    }
 }
 
 fn no_target(app: &mut CraftApp, ui: &mut Ui) {
@@ -641,9 +743,17 @@ fn tool_view(app: &mut CraftApp, ui: &mut Ui, tab: CenterTab) {
                 ui.add(egui::Label::new(RichText::new(&e.summary).color(Tokens::get(ui.ctx()).text_dim)).wrap());
             });
             ui.add_space(theme::space::SM);
-            render_result(ui, &e.result, tab);
+            if let Some((action, addr, sym)) = render_result(ui, &e.result, tab) {
+                let ctx = active_re_context(app, tab, addr, sym);
+                app.trigger_re_quick_action(action, ctx);
+            }
         }
-        Fill::Value(v) => render_result(ui, &v, tab),
+        Fill::Value(v) => {
+            if let Some((action, addr, sym)) = render_result(ui, &v, tab) {
+                let ctx = active_re_context(app, tab, addr, sym);
+                app.trigger_re_quick_action(action, ctx);
+            }
+        }
     }
 }
 
@@ -658,39 +768,48 @@ pub fn code_text(v: &Value) -> Option<&str> {
     }
 }
 
-fn render_result(ui: &mut Ui, v: &Value, tab: CenterTab) {
+fn render_result(ui: &mut Ui, v: &Value, tab: CenterTab) -> Option<(ReQuickAction, Option<String>, Option<String>)> {
     let t = Tokens::get(ui.ctx());
     if let Some(code) = code_text(v) {
-        code_view(ui, code, &t);
-        return;
+        return code_view(ui, code, &t);
     }
     let r = rows(v);
     if !r.is_empty() && matches!(tab, CenterTab::Disassembly | CenterTab::Network | CenterTab::Hex) {
-        table(ui, r, &t);
-        return;
+        return table(ui, r, &t);
     }
     egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| json_tree(ui, "result", v, 0));
+    None
 }
 
-/// Monospace code with line numbers and light keyword colouring.
-fn code_view(ui: &mut Ui, code: &str, t: &Tokens) {
+/// Monospace code with line numbers, light keyword colouring, and right-click reverse-engineering actions.
+fn code_view(ui: &mut Ui, code: &str, t: &Tokens) -> Option<(ReQuickAction, Option<String>, Option<String>)> {
     let lines: Vec<&str> = code.lines().collect();
     let row_h = 18.0;
+    let mut picked: Option<(ReQuickAction, Option<String>, Option<String>)> = None;
     egui::Frame::new().fill(t.code_bg).corner_radius(t.r()).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
         egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row_h, lines.len(), |ui, range| {
             for i in range {
                 let Some(line) = lines.get(i) else { continue };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::space::MD;
-                    ui.add_sized(
-                        Vec2::new(38.0, row_h),
-                        egui::Label::new(RichText::new(format!("{:>4}", i + 1)).font(theme::mono(theme::CODE)).color(t.text_faint)),
-                    );
-                    ui.label(highlight(line, t));
-                });
+                let resp = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = theme::space::MD;
+                        ui.add_sized(
+                            Vec2::new(38.0, row_h),
+                            egui::Label::new(RichText::new(format!("{:>4}", i + 1)).font(theme::mono(theme::CODE)).color(t.text_faint)),
+                        );
+                        ui.label(highlight(line, t))
+                    })
+                    .inner;
+                let mut act = None;
+                resp.context_menu(|ui| re_context_menu(ui, &mut act));
+                if let Some(a) = act {
+                    let addr = evidence_ui::parse_locator("address", line).and_then(|l| l.primary_address());
+                    picked = Some((a, addr, None));
+                }
             }
         });
     });
+    picked
 }
 
 const KEYWORDS: &[&str] = &[
@@ -754,10 +873,11 @@ fn highlight(line: &str, t: &Tokens) -> egui::text::LayoutJob {
     job
 }
 
-/// A generic table: columns from the first row's keys (up to 6).
-fn table(ui: &mut Ui, rows: &[Value], t: &Tokens) {
+/// A generic table: columns from the first row's keys (up to 6), with reverse-engineering context menu.
+fn table(ui: &mut Ui, rows: &[Value], t: &Tokens) -> Option<(ReQuickAction, Option<String>, Option<String>)> {
     let cols: Vec<String> = rows.first().and_then(Value::as_object).map(|m| m.keys().take(6).cloned().collect()).unwrap_or_else(|| vec!["value".into()]);
     let row_h = 20.0;
+    let mut picked: Option<(ReQuickAction, Option<String>, Option<String>)> = None;
     ui.horizontal(|ui| {
         for c in &cols {
             ui.add_sized(Vec2::new(150.0, 18.0), egui::Label::new(theme::label_text(c, theme::CAPTION).color(t.text_faint)));
@@ -766,17 +886,26 @@ fn table(ui: &mut Ui, rows: &[Value], t: &Tokens) {
     egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row_h, rows.len().min(MAX_ROWS), |ui, range| {
         for i in range {
             let Some(r) = rows.get(i) else { continue };
-            ui.horizontal(|ui| {
-                for c in &cols {
-                    let v = match r {
-                        Value::Object(m) => m.get(c).map(|v| scalar(v).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
-                        other => scalar(other).unwrap_or_default(),
-                    };
-                    ui.add_sized(Vec2::new(150.0, row_h), egui::Label::new(RichText::new(truncate(&v, 40)).font(theme::mono(theme::CODE))).truncate());
-                }
-            });
+            let row_resp = ui
+                .horizontal(|ui| {
+                    for c in &cols {
+                        let v = match r {
+                            Value::Object(m) => m.get(c).map(|v| scalar(v).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
+                            other => scalar(other).unwrap_or_default(),
+                        };
+                        ui.add_sized(Vec2::new(150.0, row_h), egui::Label::new(RichText::new(truncate(&v, 40)).font(theme::mono(theme::CODE))).truncate());
+                    }
+                })
+                .response
+                .interact(egui::Sense::click());
+            let mut act = None;
+            row_resp.context_menu(|ui| re_context_menu(ui, &mut act));
+            if let Some(a) = act {
+                picked = Some((a, row_address(r), row_name(r)));
+            }
         }
     });
+    picked
 }
 
 /// The built-in hex view of the active target's bytes (works with no tools at all).
@@ -791,6 +920,12 @@ fn hex_view(app: &mut CraftApp, ui: &mut Ui) {
     let goto_id = ui.id().with("hex-goto");
     let mut goto: String = ui.data_mut(|d| d.get_temp::<String>(goto_id).unwrap_or_default());
     let mut scroll_to: Option<usize> = None;
+    if let Some(off) = app.state.hex_jump_offset.take() {
+        let clamped = (off as usize).min(bytes.len().saturating_sub(1));
+        scroll_to = Some(clamped / 16);
+        app.state.hex_selected_offset = Some(clamped as u64);
+        goto = format!("0x{clamped:x}");
+    }
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} · {}", target.name, crate::human_bytes(bytes.len()))).font(theme::medium(theme::CAPTION)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -805,6 +940,7 @@ fn hex_view(app: &mut CraftApp, ui: &mut Ui) {
                 let s = goto.trim().trim_start_matches("0x").trim_start_matches("0X");
                 if let Ok(off) = usize::from_str_radix(s, 16) {
                     scroll_to = Some(off / 16);
+                    app.state.hex_selected_offset = Some(off as u64);
                 }
             }
         });
@@ -813,6 +949,8 @@ fn hex_view(app: &mut CraftApp, ui: &mut Ui) {
     ui.add_space(theme::space::SM);
     let rows = bytes.len().div_ceil(16);
     let row_h = 18.0;
+    let mut hex_action: Option<(ReQuickAction, u64)> = None;
+    let selected_row = app.state.hex_selected_offset.map(|o| (o as usize) / 16);
     egui::Frame::new().fill(t.code_bg).corner_radius(t.r()).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
         let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
         if let Some(r) = scroll_to {
@@ -824,7 +962,8 @@ fn hex_view(app: &mut CraftApp, ui: &mut Ui) {
                 let Some(chunk) = bytes.get(start..(start + 16).min(bytes.len())) else { continue };
                 let mut job = egui::text::LayoutJob::default();
                 let f = theme::mono(theme::CODE);
-                job.append(&format!("{start:08x}  "), 0.0, egui::TextFormat { font_id: f.clone(), color: t.text_faint, ..Default::default() });
+                let row_col = if selected_row == Some(row) { t.accent_ink } else { t.text_faint };
+                job.append(&format!("{start:08x}  "), 0.0, egui::TextFormat { font_id: f.clone(), color: row_col, ..Default::default() });
                 for (i, b) in chunk.iter().enumerate() {
                     let col = if *b == 0 {
                         t.text_faint
@@ -841,10 +980,23 @@ fn hex_view(app: &mut CraftApp, ui: &mut Ui) {
                 }
                 let ascii: String = chunk.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '·' }).collect();
                 job.append(&format!(" {ascii}"), 0.0, egui::TextFormat { font_id: f.clone(), color: t.text_dim, ..Default::default() });
-                ui.label(job);
+                let resp = ui.add(egui::Label::new(job).sense(egui::Sense::click()));
+                if resp.clicked() {
+                    app.state.hex_selected_offset = Some(start as u64);
+                }
+                let mut act = None;
+                resp.context_menu(|ui| re_context_menu(ui, &mut act));
+                if let Some(a) = act {
+                    app.state.hex_selected_offset = Some(start as u64);
+                    hex_action = Some((a, start as u64));
+                }
             }
         });
     });
+    if let Some((action, off)) = hex_action {
+        let ctx = active_re_context(app, CenterTab::Hex, Some(format!("0x{off:x}")), None);
+        app.trigger_re_quick_action(action, ctx);
+    }
 }
 
 fn result_view(app: &mut CraftApp, ui: &mut Ui) {
@@ -864,8 +1016,8 @@ fn result_view(app: &mut CraftApp, ui: &mut Ui) {
         (Some(Fill::Value(v)), None) => {
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| json_tree(ui, "result", &v, 0));
         }
-        (_, Some(e)) => evidence_view(ui, &e, &t),
-        (Some(Fill::Ready(e)), None) => evidence_view(ui, &e, &t),
+        (_, Some(e)) => evidence_view(app, ui, &e, &t),
+        (Some(Fill::Ready(e)), None) => evidence_view(app, ui, &e, &t),
         _ => widgets::empty_state(
             ui,
             "clipboard-list",
@@ -875,33 +1027,51 @@ fn result_view(app: &mut CraftApp, ui: &mut Ui) {
     }
 }
 
-fn evidence_view(ui: &mut Ui, e: &craft_anything_engine::evidence::Evidence, t: &Tokens) {
+fn evidence_view(app: &mut CraftApp, ui: &mut Ui, e: &craft_anything_engine::evidence::Evidence, t: &Tokens) {
+    let invalidated = craft_anything_engine::evidence::resolve_invalidated_ids(app.view.ledger.iter());
+    let invalidated_by = invalidated.get(&e.id).map(String::as_str);
+    let mut ev_action = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        evidence_ui::proof_card(ui, e, true, false);
+        ev_action = evidence_ui::proof_card_with_actions(ui, e, true, true, invalidated_by);
         ui.add_space(theme::space::MD);
         if let Some(code) = code_text(&e.result) {
-            code_view(ui, code, t);
+            let _ = code_view(ui, code, t);
         } else {
             json_tree(ui, "result", &e.result, 0);
         }
     });
+    if let Some(action) = ev_action {
+        match action {
+            evidence_ui::EvidenceAction::JumpToLocator { locator, tab } => app.jump_to_locator(locator, tab),
+            evidence_ui::EvidenceAction::SelectEvidence(id) => {
+                app.state.selected_evidence = Some(id);
+                app.state.views.remove(&CenterTab::Result);
+                app.state.center = CenterTab::Result;
+            }
+        }
+    }
 }
 
 fn right(app: &mut CraftApp, ui: &mut Ui) {
-    let tabs = [("search", "Inspector"), ("shield-check", "Evidence"), ("circle-help", "Unknowns")];
+    let tabs = [("search", "Inspector"), ("shield-check", "Evidence"), ("circle-help", "Unknowns"), ("workflow", "Workflow"), ("book-open", "Knowledge")];
     let sel = match app.state.right {
         RightTab::Inspector => 0,
         RightTab::Evidence => 1,
         RightTab::Unknowns => 2,
+        RightTab::Workflow => 3,
+        RightTab::Knowledge => 4,
     };
     if let Some(i) = tab_strip(ui, &tabs, sel) {
-        app.state.right = [RightTab::Inspector, RightTab::Evidence, RightTab::Unknowns].get(i).copied().unwrap_or_default();
+        app.state.right =
+            [RightTab::Inspector, RightTab::Evidence, RightTab::Unknowns, RightTab::Workflow, RightTab::Knowledge].get(i).copied().unwrap_or_default();
     }
     ui.add_space(theme::space::SM);
     match app.state.right {
         RightTab::Inspector => inspector(app, ui),
         RightTab::Evidence => ledger(app, ui),
         RightTab::Unknowns => unknowns(app, ui),
+        RightTab::Workflow => crate::workflow_ui::show(app, ui),
+        RightTab::Knowledge => crate::knowledge_ui::show(app, ui),
     }
 }
 
@@ -998,9 +1168,11 @@ fn ledger(app: &mut CraftApp, ui: &mut Ui) {
                 ui.separator();
             }
         }
+        let invalidated = craft_anything_engine::evidence::resolve_invalidated_ids(app.view.ledger.iter());
         for e in &app.view.ledger {
             let selected = app.state.selected_evidence.as_ref() == Some(&e.id);
-            if evidence_ui::ledger_row(ui, e, selected) {
+            let inv = invalidated.get(&e.id).map(String::as_str);
+            if evidence_ui::ledger_row_with_status(ui, e, selected, inv) {
                 pick = Some(e.id.clone());
             }
             ui.add_space(theme::space::XS);
@@ -1068,27 +1240,39 @@ fn bottom(app: &mut CraftApp, ui: &mut Ui) {
         if !app.state.show_raw && app.state.bottom == BottomTab::Raw {
             app.state.bottom = BottomTab::Agent;
         }
-        let mut tabs = vec![("bot", "Agent"), ("activity", jobs_title.as_str()), ("terminal", "Log")];
-        let mut kinds = vec![BottomTab::Agent, BottomTab::Jobs, BottomTab::Log];
+        let mut tabs = vec![("bot", "Agent"), ("radar", "Sessions"), ("activity", jobs_title.as_str()), ("terminal", "Log")];
+        let mut kinds = vec![BottomTab::Agent, BottomTab::Sessions, BottomTab::Jobs, BottomTab::Log];
         if app.state.show_raw {
             tabs.push(("braces", "Raw"));
             kinds.push(BottomTab::Raw);
         }
         let sel = kinds.iter().position(|k| *k == app.state.bottom).unwrap_or(0);
-        if let Some(i) = tab_strip(ui, &tabs, sel) {
+        // Reserve room on the right for the collapse button and status summary so `tab_strip`
+        // collapses to icon-only tabs before colliding with the status line on narrow consoles.
+        let tab_budget = (ui.available_width() - 136.0).max(tabs.len() as f32 * 36.0).min(ui.available_width());
+        let clicked =
+            ui.allocate_ui_with_layout(Vec2::new(tab_budget, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| tab_strip(ui, &tabs, sel)).inner;
+        if let Some(i) = clicked {
             app.state.bottom = kinds.get(i).copied().unwrap_or_default();
         }
+        let tabs_right = ui.cursor().left();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::button(ui, "chevron-down", theme::ControlSize::Small, false, "Hide the console").clicked() {
                 app.state.bottom_open = false;
             }
-            status_line(app, ui);
+            let avail = (ui.cursor().right() - tabs_right).max(0.0);
+            if avail > 0.0 {
+                ui.allocate_ui_with_layout(Vec2::new(avail, ui.available_height()), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    status_line(app, ui)
+                });
+            }
         });
     });
     ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, t.separator));
     ui.add_space(theme::space::SM);
     match app.state.bottom {
         BottomTab::Agent => chat::conversation(app, ui, true),
+        BottomTab::Sessions => crate::sessions_ui::show(app, ui),
         BottomTab::Jobs => jobs(app, ui),
         BottomTab::Log => log_view(app, ui),
         BottomTab::Raw => crate::raw_view::show(app, ui),

@@ -218,9 +218,19 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             if !app.settings.first_run_done {
                 return;
             }
-            // Simple mode keeps the bar to the essentials: Settings is in the sidebar, the mode
-            // switch and AI picker are in Settings, and the Clean room switch stays in view.
+            // Simple mode keeps the bar to the essentials on Home/Project; on the Workbench,
+            // provide one-click access back to Home / Rebuild and Settings.
             if app.beginner() {
+                if app.state.screen == Screen::Workbench {
+                    if icons::button_box(ui, "settings", CONTROL * s, app.state.settings_open, "Settings").clicked() {
+                        app.state.settings_open = !app.state.settings_open;
+                    }
+                    rule(ui);
+                    if nav_pill(ui, "hammer", &tr("Home / Rebuild")).clicked() {
+                        app.state.screen = Screen::Home;
+                    }
+                    rule(ui);
+                }
                 deep_toggle(app, ui);
                 usage_pill(app, ui);
                 return;
@@ -229,6 +239,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 app.state.settings_open = !app.state.settings_open;
             }
             rule(ui);
+            if app.state.screen == Screen::Workbench && nav_pill(ui, "hammer", &tr("Home / Rebuild")).clicked() {
+                app.state.screen = Screen::Home;
+            }
             let sel = usize::from(app.mode() == Mode::Experienced);
             if let Some(i) = widgets::segmented_scaled(ui, &["Simple", "Advanced"], sel, CONTROL - 2.0, theme::LABEL, s) {
                 app.set_mode(if i == 0 { Mode::Beginner } else { Mode::Experienced });
@@ -244,6 +257,23 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// Zoom-invariant navigation pill in the title bar (matches `deep_toggle` / `download_pill` scaling).
+fn nav_pill(ui: &mut Ui, icon: &str, text: &str) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let s = scale(ui.ctx());
+    let g = widgets::label_galley(ui, text, theme::LABEL * s, t.text);
+    let size = Vec2::new(g.size().x + 36.0 * s, CONTROL * s);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if resp.hovered() { t.hover } else { egui::Color32::TRANSPARENT };
+    ui.painter().rect(rect, t.radius, fill, egui::Stroke::new(s, t.card_border), egui::StrokeKind::Inside);
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0 * s, rect.center().y), Vec2::splat(14.0 * s));
+    icons::paint(ui, icon_rect, icon, 14.0 * s, t.icon);
+    ui.painter().galley_with_override_text_color(egui::pos2(rect.left() + 26.0 * s, rect.center().y - g.size().y / 2.0), g, t.text);
+    widgets::focus_ring(ui, &resp, rect);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text.to_string()));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// What the AI has used since the app opened ("about $3.20", or tokens without a price), once
