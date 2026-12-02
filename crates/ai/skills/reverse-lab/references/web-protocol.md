@@ -78,34 +78,25 @@ js_source_locate(action: "extract", path: "dist/bundle.js.map", destination_dir:
 
 ---
 
-## 3. Dynamic JavaScript Hook Presets & Browser Reverse (`web_page_js_analyze`, `web_browser_connect / web_page_watch`)
+## 3. Dynamic JavaScript Hook Presets & Browser Reverse (`js_hook_preset`, `browser_reverse_session`)
 
-For authorized browser, Electron, or Node.js runtime debugging, use Craft Anything's native `web_page_js_analyze` and `web_browser_connect / web_page_watch` tools to generate, inject, and capture live instrumentation (fetch, xhr, websocket, crypto, eval, json_parse, contextBridge, custom):
+For authorized browser, Electron, or Node.js runtime debugging, use Craft Anything's native `js_hook_preset` and `browser_reverse_session` tools to generate, stage, and capture instrumentation (`xhr_fetch`, `websocket`, `webcrypto`, `json_serde`, `storage_cookie`, `anti_debug_bypass`, `eval_function`, `dom_events`):
 
 ```text
 # List available hook presets and options:
-web_page_js_analyze(action: "list")
+js_hook_preset(action: "list")
 
-# Generate Fetch API interceptor template with endpoint filtering:
-web_page_js_analyze(action: "generate", preset: "fetch", filter: "/api/v1/")
+# Render Fetch/XHR interceptor template with keyword filtering and redaction:
+js_hook_preset(action: "render", preset: "xhr_fetch", filter_keywords: ["/api/v1/"])
 
-# Inject Fetch API hook directly into active browser tab:
-web_page_js_analyze(action: "inject", tab_name: "main", preset: "fetch", filter: "/api/v1/")
+# Start a persistent browser reverse session registered in runtime_sessions:
+browser_reverse_session(action: "start", target_url: "https://target.test/app")
 
-# Inject Web Crypto subtle monitor into active browser tab:
-web_page_js_analyze(action: "inject", tab_name: "main", preset: "crypto")
+# Stage/inject a JS hook preset into an active browser reverse session:
+browser_reverse_session(action: "inject_preset", session_id: "<session_id>", preset: "webcrypto")
 
-# Capture structured runtime events from active browser tab:
-web_page_js_analyze(action: "capture", tab_name: "main", export_evidence: true)
-
-# Open integrated browser reverse session with auto-injected preset:
-web_browser_connect / web_page_watch(action: "open", tab_name: "main", url: "https://target.test/app", preset: "fetch")
-
-# Capture consolidated WebSocket, network, and hook events:
-web_browser_connect / web_page_watch(action: "capture", tab_name: "main")
-
-# Export observed runtime events into standardized evidence facts:
-web_browser_connect / web_page_watch(action: "export_evidence", tab_name: "main", tags: ["auth", "crypto"])
+# Snapshot captured network/DOM/console events and restore plan:
+browser_reverse_session(action: "snapshot", session_id: "<session_id>")
 ```
 
 ## 4. WebAssembly (WASM) Reverse Engineering

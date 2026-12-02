@@ -142,6 +142,10 @@ pub mod format_kaitai_tools;
 pub mod network_replay_tools;
 pub mod reverse_python_tools;
 pub mod runtime_analyze_tools;
+// Specialized reverse engineering tools (Web Hook/Browser/WS, Android DroidASC/Workflow/Dynamic Evidence, Triage/Security/Crashdump/Windows Observe).
+pub mod android_reverse_tools;
+pub mod triage_security_tools;
+pub mod web_reverse_tools;
 
 /// Every tool, in registration order.
 pub fn all() -> Vec<crate::ToolSpec> {
@@ -225,6 +229,9 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(algorithm_verify_tools::specs());
     v.extend(runtime_analyze_tools::specs());
     v.extend(reverse_python_tools::specs());
+    v.extend(web_reverse_tools::specs());
+    v.extend(android_reverse_tools::specs());
+    v.extend(triage_security_tools::specs());
     v
 }
 

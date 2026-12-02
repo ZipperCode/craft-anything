@@ -9,6 +9,7 @@ pub mod adb;
 pub mod assets;
 pub mod capabilities;
 pub mod cdp;
+pub mod crashdump;
 pub mod cutter;
 pub mod dex_workers;
 pub mod frida;
@@ -19,6 +20,7 @@ pub mod ida;
 pub mod install;
 pub mod jadx;
 pub mod java;
+pub mod js_presets;
 #[cfg(test)]
 mod known_roots_tests;
 pub mod mcp_client;
@@ -30,6 +32,7 @@ pub mod unidbg;
 pub mod version;
 #[cfg(feature = "wasm-plugins")]
 pub mod wasm_plugin;
+pub mod windows_host;
 
 pub use table::{AccessKind, ArchiveFormat, ENGINES, ExternalEngine, Install, PackagePath, Pin, PlatformSupport};
 pub use version::version_order;

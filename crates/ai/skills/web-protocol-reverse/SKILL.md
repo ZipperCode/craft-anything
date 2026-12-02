@@ -120,8 +120,8 @@ When dynamic instrumentation, live proxying, automated browser orchestration, or
    - Fallback: `strings` / `file`.
 3. **Runtime Instrumentation & Hook Templates (`browser_debugger`)**:
    - Resolve capability: `setup_capabilities_show({ /* capability: "browser_debugger" })`.
-   - Prefer native built-ins first: generate safe, non-executing hook presets with `web_page_js_analyze(action: "generate", preset: "...")` for `fetch`, `xhr`, `websocket`, `crypto`, `eval`, `json_parse`, or Electron `contextBridge`.
-   - For live page evaluation and CDP control, dispatch native `web_browser_connect / web_page_watch({ action: "eval", expression: "..." })`.
+   - Prefer native built-ins first: generate safe, non-executing hook presets with `js_hook_preset(action: "render", preset: "...")` for `xhr_fetch`, `websocket`, `webcrypto`, `json_serde`, `storage_cookie`, `anti_debug_bypass`, `eval_function`, or `dom_events`, and track sessions via `browser_reverse_session`.
+   - For live page evaluation and CDP control, dispatch native `web_browser_connect / web_page_watch` or `browser_reverse_session`.
    - When automated multi-session browser control via Playwright is required, present setup notice for `playwright-mcp` (`setup_install_plan` / `setup_install_run` (tool: `playwright-mcp`)). Upon install, re-resolve with `refresh: true`, dispatch, and record resume metadata (`capability_id`, `installed_tool`, `setup_command`, `verified`, `strategy`, `resumed_at`) in `core_workflow_create` / `core_workflow_step_record` / `core_workflow_step_recover`.
    - Fallback: `web_browser_connect / web_page_watch` / `curl` / `file`.
 4. **WebAssembly & Bytecode Deconstruction (`js_deobfuscation`)**:
@@ -130,8 +130,8 @@ When dynamic instrumentation, live proxying, automated browser orchestration, or
 5. **Protocol Capture & Frame Analysis (`websocket_capture`) (Authorized Targets Only)**:
    - Resolve capability: `setup_capabilities_show({ /* capability: "websocket_capture" })`.
    - For offline capture analysis (zero external dependency): Record WebSocket traffic to a HAR or CDP NDJSON file with the browser relay or an authorized proxy; keep the original capture read-only.
-   - Start with `web_recording_show(action: "inspect", path: "...")` for connections, opcodes, direction counts, and time range.
-   - Use `list`/`search` with `url`, `direction`, `opcode`, `filter`, and `regex` to isolate the handshake, subscribe, or signing frames; payload previews are bounded and credentials are redacted.
+   - Start with `websocket_observe(action: "inspect_capture", path: "...")` or `websocket_observe(action: "summarize", path: "...")` for connections, opcodes, direction counts, and payload classification.
+   - Use `websocket_observe(action: "filter", ...)` with `direction`, `opcode`, `keyword`, `regex`, and `session_id` to isolate handshake, subscribe, or signing frames; payload previews are bounded and credentials are redacted.
    - Use `export` with `export_format: "ndjson"` when full redacted payloads are needed, then cite the artifact id and frame index.
    - When live capture or proxy decryption is required and no capture file exists, present setup notice for `mitmproxy` (`setup_install_plan` / `setup_install_run` (tool: `mitmproxy`)) or `tshark`. Upon install, re-resolve with `refresh: true`, dispatch `mitmweb --web-port 8081` or `tshark -Y websocket -i any`, and record resume metadata (`capability_id`, `installed_tool`, `setup_command`, `verified`, `strategy`, `resumed_at`) in `core_workflow_create` / `core_workflow_step_record` / `core_workflow_step_recover`.
    - Fallback: native `web_recording_show` / `packets_capture_show` / `strings` / `curl`.

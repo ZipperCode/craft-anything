@@ -162,6 +162,12 @@ pub const TOOLS: &[&str] = &[
     "adb_app_remove",
     "adb_app_launch",
     "adb_app_force_stop",
+    // Read-only offline specialized reverse tools (code preset generation, static fingerprinting, triage, redacted security scan, crashdump parsing).
+    "js_hook_preset",
+    "droidasc",
+    "triage",
+    "security_scan",
+    "crashdump_inspect",
 ];
 
 /// Whether `id` runs in Clean room.

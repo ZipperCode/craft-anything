@@ -28,6 +28,8 @@ pub const AREAS: &[&str] = &[
     "harmony",
     "js",
     "web",
+    "browser",
+    "websocket",
     "app",
     "firmware",
     "formats",
@@ -50,7 +52,14 @@ pub const AREAS: &[&str] = &[
     "settings",
     "plugins",
     "setup",
+    "reverse",
+    "security",
+    "crashdump",
+    "windows",
 ];
+
+/// Explicit single-word specialized tool ids outside `<area>_<action>` (e.g. Goal 10 reverse tools).
+pub const STANDALONE_IDS: &[&str] = &["droidasc", "triage"];
 
 /// A tool defined at run time rather than in code: a plugin's, or one proxied from an external
 /// MCP server. Its names are owned and its input schema is plain JSON; `run` can serve many such
@@ -271,6 +280,9 @@ mod tests {
             .iter()
             .map(|s| s.id)
             .filter(|id| {
+                if STANDALONE_IDS.contains(id) {
+                    return false;
+                }
                 let mut words = id.split('_');
                 !(words.next().is_some_and(|a| AREAS.contains(&a)) && words.count() >= 1)
             })
