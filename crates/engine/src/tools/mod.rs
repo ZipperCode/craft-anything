@@ -140,6 +140,7 @@ pub mod algorithm_verify_tools;
 pub mod app_experiment_tools;
 pub mod format_kaitai_tools;
 pub mod network_replay_tools;
+pub mod reverse_python_tools;
 pub mod runtime_analyze_tools;
 
 /// Every tool, in registration order.
@@ -223,6 +224,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(network_replay_tools::specs());
     v.extend(algorithm_verify_tools::specs());
     v.extend(runtime_analyze_tools::specs());
+    v.extend(reverse_python_tools::specs());
     v
 }
 

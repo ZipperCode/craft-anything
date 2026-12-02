@@ -53,6 +53,10 @@ pub const DEFAULT_ZERO_PROGRESS_LIMIT: u32 = 4;
 pub const DEFAULT_REPEAT_FAILURE_LIMIT: u32 = 3;
 /// Restricted read-only meta-tool for paginating spilled tool outputs.
 pub const READ_TOOL_ARTIFACT_NAME: &str = "read_tool_artifact";
+/// On-demand paginated reader for built-in and custom `SKILL.md` and `references/*.md` docs.
+pub const SKILL_REFERENCE_READ_TOOL: &str = "skill_reference_read";
+/// Model-initiated structured interactive prompt tool (`choice` / `confirm` / `text`).
+pub const ASK_USER_TOOL: &str = "ask_user";
 
 /// Returns true when a tool carries high-risk effects or performs a core approval / protected
 /// artifact deletion that MUST hard-block silent auto-advance and require explicit user approval.
@@ -64,7 +68,7 @@ pub fn is_high_risk_tool(id: &str, effects: Effects) -> bool {
 /// Returns true when running a tool may have produced external/persistent side effects, meaning
 /// subsequent transient model errors MUST NOT be blindly retried.
 fn tool_may_have_side_effects(id: &str, effects: Effects) -> bool {
-    if matches!(id, "list_toolsets" | "enable_toolset" | READ_TOOL_ARTIFACT_NAME | TASK_WAIT_TOOL | TASK_CANCEL_TOOL) {
+    if matches!(id, "list_toolsets" | "enable_toolset" | READ_TOOL_ARTIFACT_NAME | SKILL_REFERENCE_READ_TOOL | TASK_WAIT_TOOL | TASK_CANCEL_TOOL) {
         return false;
     }
     let mutating = Effects::MUTATES_TARGET
@@ -106,6 +110,10 @@ pub trait ToolHost: Send + Sync {
     }
     /// Configuration directory containing optional user custom skills (`<config_dir>/skills/`).
     fn config_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Current workspace root directory (for `.agents/skills/*/SKILL.md` discovery).
+    fn workspace_dir(&self) -> Option<PathBuf> {
         None
     }
     /// Directory where oversized tool outputs are spilled for paginated readback.
@@ -281,6 +289,9 @@ impl ToolHost for EngineHost {
 
     fn config_dir(&self) -> Option<PathBuf> {
         self.0.try_session().map(|s| s.config_dir())
+    }
+    fn workspace_dir(&self) -> Option<PathBuf> {
+        self.0.try_session().and_then(|s| s.project.as_ref().map(|p| p.root.clone())).or_else(|| std::env::current_dir().ok())
     }
 
     fn spill_dir(&self) -> Option<PathBuf> {
@@ -614,6 +625,8 @@ pub struct LoopConfig {
     pub spill_dir: Option<PathBuf>,
     /// Optional override for the custom skill config directory (falls back to host config dir).
     pub skill_config_dir: Option<PathBuf>,
+    /// Optional override for the workspace root used to discover `.agents/skills/*/SKILL.md`.
+    pub skill_workspace_dir: Option<PathBuf>,
     /// Upper bound on concurrently executing subagents spawned from this conversation.
     pub subagent_max_concurrency: usize,
     /// Duplicate-dispatch circuit breaker threshold for equivalent normalized subtasks.
@@ -640,6 +653,7 @@ impl Default for LoopConfig {
             repeat_failure_limit: DEFAULT_REPEAT_FAILURE_LIMIT,
             spill_dir: None,
             skill_config_dir: None,
+            skill_workspace_dir: None,
             subagent_max_concurrency: subagent::DEFAULT_MAX_CONCURRENCY,
             subagent_duplicate_limit: subagent::DEFAULT_DUPLICATE_DISPATCH_LIMIT,
         }
@@ -746,6 +760,8 @@ pub struct AgentLoop {
     /// Currently selected target-aware skills embedded in `system`.
     selected_skills: Vec<SkillDoc>,
     selected_skill_ids: Vec<String>,
+    /// Full merged skill catalog (Builtin + User + Workspace) available to `skill_reference_read`.
+    skill_catalog: Vec<SkillDoc>,
     last_user_intent: String,
     enabled: BTreeSet<Toolset>,
     cfg: LoopConfig,
@@ -861,19 +877,46 @@ impl AgentLoop {
         self.subagent_ctx.is_none() && !self.lean() && self.chain.iter().any(|s| s.model.fork().is_some())
     }
 
+    /// Build the full skill catalog using explicit config/workspace overrides when provided, or
+    /// standard user (`~/.craft-anything/skills`) + workspace (`.agents/skills`) roots at runtime.
+    fn load_active_skill_catalog(&self) -> Vec<SkillDoc> {
+        let roots = if self.cfg.skill_config_dir.is_some() || self.cfg.skill_workspace_dir.is_some() {
+            skills::SkillDiscoveryRoots {
+                user_skills_dir: None,
+                config_skills_dir: self.cfg.skill_config_dir.as_ref().map(|d| d.join("skills")),
+                workspace_root: self.cfg.skill_workspace_dir.clone(),
+            }
+        } else {
+            skills::SkillDiscoveryRoots {
+                user_skills_dir: skills::default_user_skills_dir(),
+                config_skills_dir: self.host.config_dir().map(|d| d.join("skills")),
+                workspace_root: self.host.workspace_dir(),
+            }
+        };
+        skills::load_skill_catalog_with_roots(&roots)
+    }
+
+    /// Ensure `self.skill_catalog` is populated for on-demand `skill_reference_read` calls.
+    fn ensure_skill_catalog(&mut self) {
+        if self.skill_catalog.is_empty() {
+            self.skill_catalog = self.load_active_skill_catalog();
+        }
+    }
+
     /// Select target-aware skills and auto-enable their domain toolsets from current session
     /// targets, workflows, evidence, and user intent.
     fn apply_target_aware_skills(&mut self, user_intent: &str) {
         if self.subagent_ctx.is_some() {
             // Subagents keep the exact routed skills and toolsets assigned at spawn time.
+            self.ensure_skill_catalog();
             return;
         }
         let lean = self.lean();
-        let config_dir = self.cfg.skill_config_dir.clone().or_else(|| self.host.config_dir());
-        let catalog = skills::load_skill_catalog(config_dir.as_deref());
+        let catalog = self.load_active_skill_catalog();
         let mut ctx = self.host.skill_context(user_intent);
         ctx.lean_builder = lean;
         let selection = skills::select_skills(&catalog, &ctx);
+        self.skill_catalog = catalog;
         let available: BTreeSet<Toolset> = self.host.toolsets().into_iter().collect();
         let mut newly_enabled = Vec::new();
         for ts in &selection.toolsets {
@@ -969,6 +1012,37 @@ impl AgentLoop {
                         "limit_lines": {"type": "integer", "minimum": 1, "maximum": context::SPILL_MAX_LIMIT_LINES, "description": "Number of lines to read (default 80)."}
                     },
                     "required": ["artifact_path"]
+                }),
+            });
+        }
+        if !self.lean() {
+            tools.push(ToolDef {
+                name: SKILL_REFERENCE_READ_TOOL.into(),
+                description: "List available reverse-engineering skills (builtin, user, workspace) or read a paginated slice of a skill's full SKILL.md or one of its references/*.md guides.".into(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "list": {"type": "boolean", "description": "When true (or when skill is omitted), list all discovered skills with their source and available references."},
+                        "skill": {"type": "string", "description": "Skill id (e.g. 'reverse-lab', 'vmp-reverse', 'android-reverse')."},
+                        "reference": {"type": "string", "description": "Optional reference name inside references/ (e.g. 'target-routing', 'vmp-trace-format'). Omit to read the full SKILL.md."},
+                        "start_line": {"type": "integer", "minimum": 1, "description": "1-based starting line number (default 1)."},
+                        "limit_lines": {"type": "integer", "minimum": 1, "maximum": skills::SKILL_READ_MAX_LIMIT_LINES, "description": "Number of lines to read (default 120)."}
+                    }
+                }),
+            });
+            tools.push(ToolDef {
+                name: ASK_USER_TOOL.into(),
+                description: "Ask the user a structured question (choice, confirm, or text) when facing ambiguous branches, target selection, missing credentials, or preferences instead of guessing.".into(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "description": "Short heading for the prompt dialog."},
+                        "question": {"type": "string", "description": "Detailed question and context for the user."},
+                        "kind": {"type": "string", "enum": ["choice", "confirm", "text"], "description": "Interaction kind: 'choice' (pick an option), 'confirm' (approve/decline), or 'text' (free text input)."},
+                        "options": {"type": "array", "items": {"type": "string"}, "description": "Selectable choices (required when kind is 'choice')."},
+                        "default_option": {"type": "string", "description": "Optional recommended/default choice."}
+                    },
+                    "required": ["title", "question", "kind"]
                 }),
             });
         }
@@ -1783,6 +1857,90 @@ impl AgentLoop {
                     Err(e) => (error_text(&e), false, e.message.clone(), None),
                 };
             }
+            SKILL_REFERENCE_READ_TOOL => {
+                self.ensure_skill_catalog();
+                let list_only = input.get("list").and_then(Value::as_bool).unwrap_or(false);
+                let skill_id = input.get("skill").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                if list_only || skill_id.is_none() {
+                    let summaries = skills::summarize_catalog(&self.skill_catalog);
+                    let count = summaries.len();
+                    let text = json!({ "count": count, "skills": summaries }).to_string();
+                    return (text, true, format!("Listed {count} skill(s)"), None);
+                }
+                let skill_id = skill_id.unwrap_or_default();
+                let reference = input.get("reference").and_then(Value::as_str);
+                let start_line = input.get("start_line").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let limit_lines = input.get("limit_lines").and_then(Value::as_u64).unwrap_or(skills::SKILL_READ_DEFAULT_LIMIT_LINES as u64) as usize;
+                return match skills::read_skill_document(&self.skill_catalog, skill_id, reference, start_line, limit_lines) {
+                    Ok(page) => {
+                        let summary = format!("Read {} lines {}-{} of {}", page.document, page.start_line, page.end_line, page.total_lines);
+                        let text = serde_json::to_string(&page).unwrap_or(page.content);
+                        (text, true, summary, None)
+                    }
+                    Err(e) => (error_text(&e), false, e.message.clone(), None),
+                };
+            }
+            ASK_USER_TOOL => {
+                let title = input.get("title").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+                let question = input.get("question").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+                if title.is_empty() || question.is_empty() {
+                    let e = ToolError::invalid("ask_user requires non-empty `title` and `question`.");
+                    return (error_text(&e), false, e.message, None);
+                }
+                let kind_raw = input.get("kind").and_then(Value::as_str).map(str::trim).unwrap_or("text");
+                let prompt_kind = match kind_raw.to_ascii_lowercase().as_str() {
+                    "choice" => PromptKind::Choice,
+                    "confirm" | "approval" => PromptKind::Approval,
+                    "text" | "input" => PromptKind::Input,
+                    other => {
+                        let e = ToolError::invalid(format!("Invalid ask_user kind {other:?}; expected 'choice', 'confirm', or 'text'."));
+                        return (error_text(&e), false, e.message, None);
+                    }
+                };
+                let options: Vec<String> = input
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
+                    .unwrap_or_default();
+                if prompt_kind == PromptKind::Choice && options.is_empty() {
+                    let e = ToolError::invalid("ask_user with kind='choice' requires a non-empty `options` array.");
+                    return (error_text(&e), false, e.message, None);
+                }
+                let default_option = input.get("default_option").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                return match self.ask_interactive_prompt(prompt_kind, title, question, options, default_option) {
+                    Some(resp) => {
+                        let cancelled = !resp.approved && resp.selected.is_none() && matches!(prompt_kind, PromptKind::Choice | PromptKind::Input);
+                        let payload = json!({
+                            "approved": resp.approved,
+                            "selected_option": resp.selected,
+                            "free_text": resp.text,
+                            "cancelled": cancelled,
+                        });
+                        let summary = if cancelled {
+                            format!("User cancelled prompt: {title}")
+                        } else if let Some(sel) = payload["selected_option"].as_str() {
+                            format!("User selected: {sel}")
+                        } else if payload["free_text"].as_str().is_some_and(|s| !s.is_empty()) {
+                            format!("User answered: {title}")
+                        } else if resp.approved {
+                            format!("User confirmed: {title}")
+                        } else {
+                            format!("User declined: {title}")
+                        };
+                        (payload.to_string(), true, summary, None)
+                    }
+                    None => {
+                        let payload = json!({
+                            "approved": false,
+                            "selected_option": null,
+                            "free_text": null,
+                            "cancelled": true,
+                            "reason": "stopped_or_cancelled",
+                        });
+                        (payload.to_string(), false, format!("Prompt cancelled or stopped: {title}"), None)
+                    }
+                };
+            }
             TASK_SPAWN_TOOL => {
                 let specs = match subagent::parse_spawn_input(&input) {
                     Ok(s) => s,
@@ -1982,7 +2140,9 @@ impl AgentLoop {
         answer
     }
 
-    /// Emit a structured [`AgentEvent::InteractivePrompt`] and block this worker thread until answered or stopped.
+    /// Emit a structured [`AgentEvent::InteractivePrompt`] and block this worker thread until answered,
+    /// cancelled, or stopped. Returns `None` immediately when already stopped/cancelled or when no
+    /// event receiver is connected (preventing deadlocks in headless runs).
     fn ask_interactive_prompt(
         &mut self,
         kind: PromptKind,
@@ -1991,6 +2151,10 @@ impl AgentLoop {
         options: Vec<String>,
         default_option: Option<String>,
     ) -> Option<PromptResponse> {
+        let cancel = self.cancel.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if self.stop.is_stopped() || cancel.is_cancelled() {
+            return None;
+        }
         let seq = self.prompt_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let local_id = format!("prompt_{seq}");
         let (request_id, subagent_id, full_title, full_msg) = match &self.subagent_ctx {
@@ -2001,7 +2165,7 @@ impl AgentLoop {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(request_id.clone(), tx);
-        self.emit(AgentEvent::InteractivePrompt {
+        let event = AgentEvent::InteractivePrompt {
             request_id: request_id.clone(),
             kind,
             title: full_title.clone(),
@@ -2009,10 +2173,18 @@ impl AgentLoop {
             options,
             default_option,
             subagent_id: subagent_id.clone(),
-        });
+        };
+        let delivered = match &self.subagent_ctx {
+            Some(sub) => sub.parent_events.send(event).is_ok(),
+            None => self.events.send(event).is_ok(),
+        };
+        if !delivered {
+            self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&request_id);
+            return None;
+        }
         self.host
             .journal("interactive_prompt", json!({"request_id": request_id, "subagent_id": subagent_id, "kind": kind, "title": full_title, "state": "asked"}));
-        let answer = wait_prompt_response(&rx, &self.stop);
+        let answer = wait_prompt_response(&rx, &self.stop, &cancel);
         self.prompt_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&request_id);
         self.host.journal("interactive_prompt", json!({"request_id": request_id, "subagent_id": subagent_id, "approved": answer.as_ref().map(|a| a.approved)}));
         answer
@@ -2051,6 +2223,7 @@ pub(crate) fn run_subagent_loop(
         system_lean: false,
         selected_skills,
         selected_skill_ids,
+        skill_catalog: Vec::new(),
         last_user_intent: String::new(),
         enabled,
         cfg,
@@ -2098,11 +2271,14 @@ struct ToolBatchOutcome {
     build_command_only: bool,
 }
 
-fn wait_prompt_response(rx: &Receiver<PromptResponse>, stop: &Stop) -> Option<PromptResponse> {
+fn wait_prompt_response(rx: &Receiver<PromptResponse>, stop: &Stop, cancel: &CancelToken) -> Option<PromptResponse> {
     loop {
+        if stop.is_stopped() || cancel.is_cancelled() {
+            return None;
+        }
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(a) => return Some(a),
-            Err(RecvTimeoutError::Timeout) if !stop.is_stopped() => {}
+            Err(RecvTimeoutError::Timeout) if !stop.is_stopped() && !cancel.is_cancelled() => {}
             _ => return None,
         }
     }
@@ -2178,6 +2354,7 @@ impl ApiConversation {
             system_lean: false,
             selected_skills: Vec::new(),
             selected_skill_ids: Vec::new(),
+            skill_catalog: Vec::new(),
             last_user_intent: String::new(),
             enabled,
             cfg,
@@ -2940,6 +3117,7 @@ pub(crate) mod tests {
             system_lean: false,
             selected_skills: Vec::new(),
             selected_skill_ids: Vec::new(),
+            skill_catalog: Vec::new(),
             last_user_intent: String::new(),
             enabled: BTreeSet::from([Toolset::Core]),
             cfg: LoopConfig::default(),
@@ -3012,6 +3190,7 @@ pub(crate) mod tests {
             system_lean: false,
             selected_skills: Vec::new(),
             selected_skill_ids: Vec::new(),
+            skill_catalog: Vec::new(),
             last_user_intent: String::new(),
             enabled: BTreeSet::from([Toolset::Core]),
             cfg: LoopConfig { lean_for_local: true, ..Default::default() },
@@ -3724,5 +3903,231 @@ pub(crate) mod tests {
         assert!(text.contains("\"k\""));
         assert!(id.is_none());
         assert!(truncate_json(&json!("é".repeat(50_000)), 1000).len() < 1100);
+    }
+
+    #[test]
+    fn skill_reference_read_tool_lists_and_pages_builtin_and_workspace_skills() {
+        let ws = tempfile::tempdir().unwrap();
+        let custom_dir = ws.path().join(".agents/skills/custom-protocol");
+        std::fs::create_dir_all(custom_dir.join("references")).unwrap();
+        std::fs::write(
+            custom_dir.join("SKILL.md"),
+            "---\nname: custom-protocol\ndescription: Custom binary wire protocol\n---\n# Custom Protocol\nHeader magic is 0xCAFE.\n",
+        )
+        .unwrap();
+        std::fs::write(custom_dir.join("references/frames.md"), "# Frame Layout\nOffset 0: magic\nOffset 4: length\n").unwrap();
+
+        let seen_results: Arc<Mutex<Vec<String>>> = Arc::default();
+        struct SkillReaderModel {
+            step: usize,
+            seen_results: Arc<Mutex<Vec<String>>>,
+        }
+        impl ChatModel for SkillReaderModel {
+            fn turn(&mut self, req: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
+                if let Some(last) = req.messages.last() {
+                    for b in &last.blocks {
+                        if let Block::ToolResult { content, .. } = b {
+                            self.seen_results.lock().unwrap().push(content.clone());
+                        }
+                    }
+                }
+                self.step += 1;
+                match self.step {
+                    1 => turn(
+                        vec![Block::ToolUse { id: "s1".into(), name: SKILL_REFERENCE_READ_TOOL.into(), input: json!({"list": true}) }],
+                        StopReason::ToolUse,
+                    ),
+                    2 => turn(
+                        vec![Block::ToolUse {
+                            id: "s2".into(),
+                            name: SKILL_REFERENCE_READ_TOOL.into(),
+                            input: json!({"skill": "vmp-reverse", "reference": "vmp-trace-format", "start_line": 1, "limit_lines": 20}),
+                        }],
+                        StopReason::ToolUse,
+                    ),
+                    3 => turn(
+                        vec![Block::ToolUse {
+                            id: "s3".into(),
+                            name: SKILL_REFERENCE_READ_TOOL.into(),
+                            input: json!({"skill": "custom-protocol", "reference": "frames", "start_line": 1, "limit_lines": 10}),
+                        }],
+                        StopReason::ToolUse,
+                    ),
+                    _ => turn(vec![Block::Text { text: "Loaded skill references.".into() }], StopReason::EndTurn),
+                }
+            }
+            fn model(&self) -> String {
+                "skill-reader-mock".into()
+            }
+        }
+
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let model = SkillReaderModel { step: 0, seen_results: Arc::clone(&seen_results) };
+        let cfg = LoopConfig { skill_workspace_dir: Some(ws.path().to_path_buf()), ..LoopConfig::default() };
+        let model_slot =
+            ModelSlot { name: "test".into(), model: Box::new(model), local: false, effort: None, max_turns: 8, context_tokens: 0, tools: Default::default() };
+        let mut conv = ApiConversation::start(host, vec![model_slot], cfg).unwrap();
+        conv.send("Inspect skill catalog");
+        let events = drain_until_done(&mut conv, |_, _| {});
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone { .. })));
+
+        let results = seen_results.lock().unwrap();
+        assert_eq!(results.len(), 3);
+        let list_json: Value = serde_json::from_str(&results[0]).expect("list output should be JSON");
+        assert!(list_json["count"].as_u64().unwrap_or(0) >= 8);
+        assert!(results[0].contains("custom-protocol"));
+        assert!(results[0].contains("vmp-trace-format"));
+
+        let vmp_page: Value = serde_json::from_str(&results[1]).expect("vmp reference output should be JSON");
+        assert_eq!(vmp_page["skill"], "vmp-reverse");
+        assert_eq!(vmp_page["reference"], "vmp-trace-format");
+        assert!(vmp_page["content"].as_str().unwrap_or_default().contains("Salwan"));
+
+        let custom_page: Value = serde_json::from_str(&results[2]).expect("custom reference output should be JSON");
+        assert_eq!(custom_page["skill"], "custom-protocol");
+        assert!(custom_page["content"].as_str().unwrap_or_default().contains("Offset 0: magic"));
+    }
+
+    #[test]
+    fn ask_user_tool_emits_interactive_prompt_and_returns_structured_answer() {
+        let seen_results: Arc<Mutex<Vec<String>>> = Arc::default();
+        struct AskUserModel {
+            step: usize,
+            seen_results: Arc<Mutex<Vec<String>>>,
+        }
+        impl ChatModel for AskUserModel {
+            fn turn(&mut self, req: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
+                if let Some(last) = req.messages.last() {
+                    for b in &last.blocks {
+                        if let Block::ToolResult { content, .. } = b {
+                            self.seen_results.lock().unwrap().push(content.clone());
+                        }
+                    }
+                }
+                self.step += 1;
+                if self.step == 1 {
+                    turn(
+                        vec![Block::ToolUse {
+                            id: "ask_1".into(),
+                            name: ASK_USER_TOOL.into(),
+                            input: json!({
+                                "title": "Select Target ABI",
+                                "question": "Which native ABI should be analyzed first?",
+                                "kind": "choice",
+                                "options": ["arm64-v8a", "armeabi-v7a"],
+                                "default_option": "arm64-v8a"
+                            }),
+                        }],
+                        StopReason::ToolUse,
+                    )
+                } else {
+                    turn(vec![Block::Text { text: "Proceeding with chosen ABI.".into() }], StopReason::EndTurn)
+                }
+            }
+            fn model(&self) -> String {
+                "ask-user-mock".into()
+            }
+        }
+
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let model = AskUserModel { step: 0, seen_results: Arc::clone(&seen_results) };
+        let model_slot =
+            ModelSlot { name: "test".into(), model: Box::new(model), local: false, effort: None, max_turns: 5, context_tokens: 0, tools: Default::default() };
+        let mut conv = ApiConversation::start(host, vec![model_slot], LoopConfig::default()).unwrap();
+        conv.send("Analyze APK");
+
+        let mut saw_prompt = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut finished = false;
+        while std::time::Instant::now() < deadline && !finished {
+            for ev in conv.poll() {
+                match ev {
+                    AgentEvent::InteractivePrompt { request_id, kind, title, options, default_option, .. } => {
+                        saw_prompt = true;
+                        assert_eq!(kind, PromptKind::Choice);
+                        assert_eq!(title, "Select Target ABI");
+                        assert_eq!(options, vec!["arm64-v8a", "armeabi-v7a"]);
+                        assert_eq!(default_option.as_deref(), Some("arm64-v8a"));
+                        conv.answer_prompt(&request_id, PromptResponse::choose("armeabi-v7a"));
+                    }
+                    AgentEvent::TurnDone { .. } => {
+                        finished = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !finished {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(saw_prompt, "ask_user must emit AgentEvent::InteractivePrompt");
+        assert!(finished, "conversation must finish after answer_prompt");
+
+        let results = seen_results.lock().unwrap();
+        assert_eq!(results.len(), 1);
+        let parsed: Value = serde_json::from_str(&results[0]).expect("ask_user result should be structured JSON");
+        assert_eq!(parsed["approved"], true);
+        assert_eq!(parsed["selected_option"], "armeabi-v7a");
+        assert_eq!(parsed["cancelled"], false);
+    }
+
+    #[test]
+    fn ask_user_tool_exits_safely_without_deadlock_on_stop() {
+        struct HangingAskModel;
+        impl ChatModel for HangingAskModel {
+            fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
+                turn(
+                    vec![Block::ToolUse {
+                        id: "ask_stop".into(),
+                        name: ASK_USER_TOOL.into(),
+                        input: json!({
+                            "title": "Confirm Action",
+                            "question": "Proceed with live capture?",
+                            "kind": "confirm"
+                        }),
+                    }],
+                    StopReason::ToolUse,
+                )
+            }
+            fn model(&self) -> String {
+                "ask-stop-mock".into()
+            }
+        }
+
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let model_slot = ModelSlot {
+            name: "test".into(),
+            model: Box::new(HangingAskModel),
+            local: false,
+            effort: None,
+            max_turns: 5,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let mut conv = ApiConversation::start(host, vec![model_slot], LoopConfig::default()).unwrap();
+        conv.send("Start");
+
+        let mut stopped = false;
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !finished {
+            for ev in conv.poll() {
+                match ev {
+                    AgentEvent::InteractivePrompt { .. } if !stopped => {
+                        conv.stop();
+                        stopped = true;
+                    }
+                    AgentEvent::TurnDone { .. } => {
+                        finished = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !finished {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(stopped, "InteractivePrompt should have been emitted before stop");
+        assert!(finished, "conversation must exit cleanly after stop() without deadlocking");
     }
 }

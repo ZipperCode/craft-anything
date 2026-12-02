@@ -982,6 +982,7 @@ impl SubagentManager {
                 repeat_failure_limit: env.base_cfg.repeat_failure_limit,
                 spill_dir: env.base_cfg.spill_dir.clone(),
                 skill_config_dir: env.base_cfg.skill_config_dir.clone(),
+                skill_workspace_dir: env.base_cfg.skill_workspace_dir.clone(),
                 subagent_max_concurrency: 1,
                 subagent_duplicate_limit: 1,
             };

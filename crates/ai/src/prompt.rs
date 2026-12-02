@@ -1,8 +1,7 @@
 //! The system prompt for the built-in agent (and the preamble handed to agent CLIs).
 
 use crate::model::Effort;
-use crate::skills::SkillDoc;
-
+use crate::skills::{DEFAULT_SKILL_PROMPT_BUDGET_CHARS, DEFAULT_TOTAL_SKILLS_PROMPT_BUDGET_CHARS, SkillDoc};
 const METHOD: &str = "\
 You are the investigator inside Craft Anything, an app that shows people how a piece of software works and helps them rebuild it. You work through tools that inspect programs, apps, files, websites and devices. Every analysis tool returns evidence with an id (ev_…).
 
@@ -35,11 +34,19 @@ The user is experienced. Be terse and precise: addresses, symbol names, evidence
 const REBUILD_NOTE: &str = "\
 Rebuild mode: preserve user-visible behavior backed by evidence, work cleanly inside the project workspace, and verify builds and checks after edits.";
 
+const INTERACTIVE_AND_SKILL_TOOLS: &str = "\
+Interactive & skill tools (ask_user / skill_reference_read):
+- Use ask_user when you hit genuinely ambiguous branches, target/mode choices, missing credentials/tokens, or user preferences — ask a concise structured form (choice / confirm / text) instead of guessing.
+- Active Skills below show bounded summaries and their available `references` index. Call skill_reference_read to page the full SKILL.md or any `references/*.md` (e.g. G0-G4 decision trees, tool degradation ladders, VMP trace formats, differential verification) on demand.";
+
+const DEEP_PYTHON_SANDBOX_NOTE: &str = "\
+Controlled Python sandbox (reverse_python):
+- In Deep mode, use reverse_python for one-off algorithm reconstruction, decryption/parsing helpers, or Z3/symbolic helper scripts inside the managed Python sandbox (bounded stdout/stderr with full artifact spill and protected-directory guards).";
+
 const SUBAGENT_DELEGATION: &str = "\
 Parallel subagents (task_spawn / task_wait / task_cancel):
 - Use task_spawn only for independent multi-step reverse-engineering slices (e.g. APK DEX, native .so, network capture) with target_scope and format_hints for automatic skill/toolset routing; do not delegate single-step reads.
 - Collect structured SubagentHandoff results and merged ev_* IDs via task_wait (or abort with task_cancel); subagents cannot sign off terminal workflow criteria, waive acceptance, approve dependencies, or delete protected artifacts.";
-/// Isolation and handoff contract injected into a subagent's system prompt.
 #[derive(Debug, Clone, Copy)]
 pub struct SubagentPromptNote<'a> {
     pub id: &'a str,
@@ -81,12 +88,20 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
         "Analysis mode: Deep. Use every tool that helps: our own engines read a target's code, files and pages, and Ghidra adds its decompiler when it's installed. Evidence records which engine produced it."
     };
     let mut out = String::from(METHOD);
-    if ctx.memory && ctx.subagent.is_none() {
-        out.push_str("\n\n");
-        out.push_str(MEMORY);
-        if ctx.subagents && !ctx.rebuild {
+    if ctx.memory {
+        if ctx.subagent.is_none() {
             out.push_str("\n\n");
-            out.push_str(SUBAGENT_DELEGATION);
+            out.push_str(MEMORY);
+            if ctx.subagents && !ctx.rebuild {
+                out.push_str("\n\n");
+                out.push_str(SUBAGENT_DELEGATION);
+            }
+        }
+        out.push_str("\n\n");
+        out.push_str(INTERACTIVE_AND_SKILL_TOOLS);
+        if !ctx.clean_room {
+            out.push_str("\n\n");
+            out.push_str(DEEP_PYTHON_SANDBOX_NOTE);
         }
     }
     if let Some(sub) = ctx.subagent {
@@ -109,11 +124,14 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
     }
     if ctx.memory && !ctx.skills.is_empty() {
         out.push_str("\n\n## Active Skills\n");
+        let per_skill_budget = (DEFAULT_TOTAL_SKILLS_PROMPT_BUDGET_CHARS / ctx.skills.len().max(1)).clamp(800, DEFAULT_SKILL_PROMPT_BUDGET_CHARS);
         for skill in ctx.skills {
             out.push_str("\n### Skill: ");
             out.push_str(&skill.id);
-            out.push('\n');
-            out.push_str(&skill.body);
+            out.push_str(" [");
+            out.push_str(skill.source.label());
+            out.push_str("]\n");
+            out.push_str(&skill.prompt_excerpt(per_skill_budget));
             out.push('\n');
         }
     }
@@ -237,5 +255,44 @@ mod tests {
         assert!(!lean.contains("core_workflow_create"));
         assert!(!lean.contains("core_brief_write"));
         assert!(!lean.contains("task_spawn"));
+    }
+
+    #[test]
+    fn prompt_guides_ask_user_skill_reference_read_and_reverse_python_with_bounded_skills() {
+        let skills = crate::skills::builtin_skills();
+        let rev_lab: Vec<_> = skills.into_iter().filter(|s| s.id == crate::skills::ID_REVERSE_LAB).collect();
+        let deep = build_system_prompt(&PromptContext {
+            beginner: false,
+            clean_room: false,
+            memory: true,
+            rebuild: false,
+            skills: &rev_lab,
+            investigation: "{}",
+            workflow_summary: None,
+            evidence_summary: None,
+            subagents: true,
+            subagent: None,
+        });
+        assert!(deep.contains("ask_user"));
+        assert!(deep.contains("skill_reference_read"));
+        assert!(deep.contains("reverse_python"));
+        assert!(deep.contains("target-routing"));
+        assert!(deep.len() < rev_lab[0].body.len() + 6000, "system prompt must keep skill bodies bounded");
+
+        let clean = build_system_prompt(&PromptContext {
+            beginner: false,
+            clean_room: true,
+            memory: true,
+            rebuild: false,
+            skills: &rev_lab,
+            investigation: "{}",
+            workflow_summary: None,
+            evidence_summary: None,
+            subagents: true,
+            subagent: None,
+        });
+        assert!(clean.contains("ask_user"));
+        assert!(clean.contains("skill_reference_read"));
+        assert!(!clean.contains("reverse_python"), "Clean room prompt must not advertise Deep-only reverse_python");
     }
 }
