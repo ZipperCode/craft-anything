@@ -40,3 +40,6 @@ Android analysis embedded thin workers (`crates/engines/workers/android/`):
 - jnitrace-engine v1.1.1 (`jnitrace-engine-bundle.js`, gitHead `463aab6ffdaf868a73490745979229174f9ee2bf`, https://github.com/chame1eon/jnitrace-engine) — MIT License. Copyright (c) 2019 chame1eon.
 - FART offline DEX CodeItem repair (`dex-repair-worker.py`) — Apache License, Version 2.0. Copyright 2019 hanbinglengyue (FART project) and contributors.
 - DexSearchBridge (`DexSearchBridge.java`) — Apache License, Version 2.0 thin runner interfacing with external LuckyPray/DexKit runtime (no LGPL core source bundled).
+
+Native reverse-engineering embedded thin workers (`crates/engines/workers/native/`):
+- Clean-room Python thin wrappers (`ida-worker.py`, `elf-inspect-worker.py`, `capability-inspect-worker.py`, `triton-analyze-worker.py`, `native-recover-worker.py`, `native-recover-verify.py`, `deobfuscate-d810-worker.py`, `deobfuscate-msynth-worker.py`) — MIT OR Apache-2.0. External commercial or GPL/LGPL tools (IDA Pro, Hex-Rays, d810-ng, VMPDump, Mergen, NoVmp, SoFixer, capa, Triton, msynth, radare2, x64dbg, Ghidra) are invoked strictly as optional external processes and are not vendored.

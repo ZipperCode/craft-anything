@@ -29,11 +29,11 @@ Specialized skill for auditing Windows Portable Executable (PE32/PE32+) binaries
    - If a CLR header is present, enable `managed` toolset and inspect via `managed_assembly_show`, `managed_members_list`, `managed_native_calls_list`, and `managed_ilspy_decompile`.
    - For Windows Minidumps, run `native_crash_show`.
 2. **Import/Export & Capability Auditing (G1-G2)**:
-   - Audit IAT and EAT with `native_library_calls_list` and `native_offered_symbols_list`.
+   - Audit IAT, EAT, and behavioral indicators with `native_library_calls_list`, `native_offered_symbols_list`, and `capability_capa_inspect` (treating capa matches as `static_candidate` evidence).
    - Flag anti-debug/anti-analysis indicators (`IsDebuggerPresent`, `CheckRemoteDebuggerPresent`, `NtQueryInformationProcess`, `GetThreadContext`, PEB `BeingDebugged` / `NtGlobalFlag`) as observed indicators, then trace callers via `native_xrefs_list`.
 3. **Targeted Disassembly & Decompilation (G2)**:
-   - Inspect candidate validation, crypto, or network routines using `native_function_study`, `native_function_disassemble`, and `native_function_pseudocode` (or `native_rizin_command_run` / `native_objdump_run` fallback).
-   - If `.vmp0`/`.vmp1` or high-entropy virtualized sections are detected, pair with `vmp-reverse`.
+   - Inspect candidate validation, crypto, or network routines using `native_function_study`, `native_function_disassemble`, `native_function_pseudocode`, `ida_inspect`, `r2_inspect`, or `deobfuscate_run` (`d810-ng` / `msynth`) (with `native_rizin_command_run` / `native_objdump_run` fallback).
+   - If `.vmp0`/`.vmp1` or high-entropy virtualized sections are detected, pair with `vmp-reverse` (`vmp_dump`, `native_devirtualize`, `triton_analyze`, `native_recover`).
 4. **Dynamic Verification & Host Realism (G3-G4)**:
-   - Check engine availability via `setup_capabilities_show`. On non-Windows hosts (macOS/Linux), report Windows-only dynamic debugger limitations transparently rather than assuming live execution.
+   - Check engine availability via `setup_capabilities_show` and `native_mcp_session` (`x64dbg-mcp`, `ghidra-mcp`, `r2mcp`; note remote x64dbg ZeroMQ requires a private trusted network or SSH tunnel and Windows host absolute paths). On non-Windows hosts (macOS/Linux), report Windows-only dynamic debugger limitations transparently rather than assuming live execution.
    - Record findings via `core_finding_record` and close workflow gates via `core_workflow_step_record`.

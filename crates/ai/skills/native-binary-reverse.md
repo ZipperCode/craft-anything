@@ -34,12 +34,12 @@ Specialized skill for compiled native executables, shared libraries (`.so`, `.dy
    - Locate candidate functions via `native_strings_find`, `native_functions_search`, `native_library_calls_list`, and `native_xrefs_list` before decompiling.
    - Inspect call neighborhoods with `native_function_callers_list`, `native_function_callees_list`, and `native_call_graph_show`.
 3. **Bounded Disassembly & Decompilation (G2)**:
-   - Use `native_function_study`, `native_function_disassemble`, and `native_function_pseudocode` (in Deep mode when Ghidra is ready) or fallback to `native_objdump_run` / `native_rizin_command_run`.
+   - Use `native_function_study`, `native_function_disassemble`, and `native_function_pseudocode` (in Deep mode when Ghidra is ready), or `ida_inspect`, `r2_inspect`, `elf_lief_inspect`, `so_dump_repair`, `capability_capa_inspect`, `deobfuscate_run`, and fallback to `native_objdump_run` / `native_rizin_command_run`.
    - Record semantic annotations (`native_name_set`, `native_comment_write`) and trace values via `native_value_flow_show`.
    - For build diffs, use `app_builds_line_up` and `app_function_versions_compare`.
 4. **Dynamic Verification (G3, Consent Required)**:
    - Check engine readiness via `setup_capabilities_show`.
-   - Use `native_gdb_session_begin` / `native_rizin_session_begin` or `frida_session_begin` / `frida_script_run` only with explicit operator consent.
+   - Use `native_mcp_session` (`x64dbg-mcp` / `ghidra-mcp` / `r2mcp`), `instruction_trace` (QBDI / Frida Stalker -> `triton_analyze`), `native_gdb_session_begin` / `native_rizin_session_begin`, or `frida_session_begin` / `frida_script_run` only with explicit operator consent.
    - Track active sessions with `runtime_session_register`, `runtime_session_heartbeat`, and `runtime_session_events`.
 5. **Proof & Closure (G4)**:
    - Record verified facts with `core_finding_record` and close workflow steps via `core_workflow_step_record`.

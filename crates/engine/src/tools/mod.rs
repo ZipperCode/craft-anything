@@ -128,6 +128,13 @@ pub mod apk_artifact_tools;
 pub mod dex_tools;
 pub mod frida_jni_tools;
 pub mod unidbg_tools;
+// High-order native binary reverse engineering, IDA 4-layer, native MCP sessions, VMP, Triton & deobfuscation.
+pub mod deobfuscate_tools;
+pub mod ida_mcp_tools;
+pub mod native_elf_capa_tools;
+pub mod native_recover_tools;
+pub mod triton_trace_tools;
+pub mod vmp_tools;
 
 /// Every tool, in registration order.
 pub fn all() -> Vec<crate::ToolSpec> {
@@ -199,6 +206,12 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(apk_artifact_tools::specs());
     v.extend(unidbg_tools::specs());
     v.extend(frida_jni_tools::specs());
+    v.extend(ida_mcp_tools::specs());
+    v.extend(native_elf_capa_tools::specs());
+    v.extend(vmp_tools::specs());
+    v.extend(triton_trace_tools::specs());
+    v.extend(native_recover_tools::specs());
+    v.extend(deobfuscate_tools::specs());
     v
 }
 

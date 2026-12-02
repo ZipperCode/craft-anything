@@ -683,6 +683,276 @@ pub fn content_text(result: &Value) -> String {
         .unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// Upstream Native Reverse-Engineering MCP Sessions (x64dbg-mcp / ghidra-mcp / r2mcp)
+// ---------------------------------------------------------------------------
+
+/// Supported upstream native reverse-engineering MCP backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NativeMcpBackend {
+    X64dbgMcp,
+    GhidraMcp,
+    R2Mcp,
+}
+
+impl NativeMcpBackend {
+    pub const ALL: [NativeMcpBackend; 3] = [NativeMcpBackend::X64dbgMcp, NativeMcpBackend::GhidraMcp, NativeMcpBackend::R2Mcp];
+
+    pub const fn engine_id(self) -> &'static str {
+        match self {
+            NativeMcpBackend::X64dbgMcp => "x64dbg-mcp",
+            NativeMcpBackend::GhidraMcp => "ghidra-mcp",
+            NativeMcpBackend::R2Mcp => "r2mcp",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "x64dbg" | "x64dbg-mcp" | "x64dbg_mcp" => Some(NativeMcpBackend::X64dbgMcp),
+            "ghidra" | "ghidra-mcp" | "ghidra_mcp" => Some(NativeMcpBackend::GhidraMcp),
+            "r2" | "radare2" | "r2mcp" | "r2-mcp" | "r2_mcp" => Some(NativeMcpBackend::R2Mcp),
+            _ => None,
+        }
+    }
+}
+
+/// Advisory text emitted whenever x64dbg remote ZeroMQ mode is discovered or connected.
+pub const X64DBG_REMOTE_ZMQ_WARNING: &str = "x64dbg remote ZeroMQ transport has NO built-in authentication or encryption. Use it ONLY over a private trusted network or SSH tunnel, and supply Windows host absolute paths verbatim (e.g. C:\\Users\\lab\\target.exe).";
+
+/// Discovery snapshot for one upstream native MCP backend with five-layer observable readiness.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeMcpDiscovery {
+    pub backend: NativeMcpBackend,
+    pub engine_id: String,
+    pub platform_supported: bool,
+    pub layers: crate::capabilities::ObservableLayers,
+    pub stage: crate::capabilities::ReadinessStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub remote_mode: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub security_advisories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_prerequisites: Vec<String>,
+    pub notes: String,
+}
+
+/// Preserve Windows host absolute path format verbatim (do not rewrite drive letters or backslashes).
+pub fn normalize_x64dbg_host_path(path: &str) -> Result<String, ToolError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::invalid("x64dbg target path cannot be empty"));
+    }
+    let bytes = trimmed.as_bytes();
+    let is_windows_drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc = trimmed.starts_with(r"\\");
+    if is_windows_drive {
+        // Keep Windows host path separators as backslashes.
+        return Ok(trimmed.replace('/', "\\"));
+    }
+    if is_unc {
+        return Ok(trimmed.to_string());
+    }
+    Err(ToolError::invalid(format!(
+        "x64dbg remote/host path must be a Windows host absolute path (e.g. C:\\path\\to\\target.exe or \\\\server\\share\\target.exe), got '{trimmed}'"
+    )))
+}
+
+/// Discover an upstream native MCP backend (`x64dbg-mcp`, `ghidra-mcp`, or `r2mcp`) and compute
+/// its five-layer observable readiness (`Installed -> Configured -> TransportConnected -> TargetMatched -> ExecutedVerified`).
+pub fn discover_native_mcp_backend(
+    backend: NativeMcpBackend,
+    ctx: &crate::capabilities::CapabilityProbeContext<'_>,
+    endpoint_override: Option<&str>,
+    remote_mode: bool,
+    runtime_obs: Option<&crate::capabilities::RuntimeObservation>,
+) -> NativeMcpDiscovery {
+    use crate::capabilities::{LayerState, ObservableLayers, ToolAvailability, probe_tool};
+
+    let engine_id = backend.engine_id();
+    let probe = crate::engine(engine_id).map(|e| probe_tool(e, ctx));
+    let (installed, configured_static, platform_supported, binary_path, missing_prerequisites, notes) = match probe {
+        Some(r) => {
+            let inst = matches!(r.availability, ToolAvailability::Ready | ToolAvailability::InstalledMissingPrerequisites);
+            let cfg = r.availability == ToolAvailability::Ready;
+            (inst, cfg, r.platform_supported, r.found_path, r.missing_prerequisites, r.notes)
+        }
+        None => (false, false, true, None, Vec::new(), String::new()),
+    };
+
+    let endpoint = endpoint_override.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
+        let env_key = match backend {
+            NativeMcpBackend::X64dbgMcp => "X64DBG_MCP_URL",
+            NativeMcpBackend::GhidraMcp => "GHIDRA_MCP_URL",
+            NativeMcpBackend::R2Mcp => "R2MCP_URL",
+        };
+        ctx.process_env.get(env_key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    });
+
+    let effective_remote = remote_mode
+        || endpoint.as_deref().is_some_and(|ep| {
+            !craft_anything_platform::standin_server::host_is_loopback(
+                ep.trim_start_matches("http://").trim_start_matches("https://").trim_start_matches("tcp://").split('/').next().unwrap_or_default(),
+                None,
+            )
+        })
+        || (backend == NativeMcpBackend::X64dbgMcp && !ctx.os.eq_ignore_ascii_case("windows"));
+
+    let configured = configured_static || endpoint.is_some();
+    let layers = ObservableLayers {
+        installed: installed || endpoint.is_some(),
+        configured,
+        transport_connected: runtime_obs.map_or(LayerState::Unknown, |o| o.transport_connected),
+        target_matched: runtime_obs.map_or(LayerState::Unknown, |o| o.target_matched),
+        executed_verified: runtime_obs.map_or(LayerState::Unknown, |o| o.executed_verified),
+    };
+    let stage = layers.highest_stage(platform_supported || (backend == NativeMcpBackend::X64dbgMcp && effective_remote));
+
+    let mut security_advisories = Vec::new();
+    if backend == NativeMcpBackend::X64dbgMcp && effective_remote {
+        security_advisories.push(X64DBG_REMOTE_ZMQ_WARNING.to_string());
+    }
+
+    NativeMcpDiscovery {
+        backend,
+        engine_id: engine_id.to_string(),
+        platform_supported: platform_supported || (backend == NativeMcpBackend::X64dbgMcp && effective_remote),
+        layers,
+        stage,
+        binary_path,
+        endpoint,
+        remote_mode: effective_remote,
+        security_advisories,
+        missing_prerequisites,
+        notes,
+    }
+}
+
+/// Report produced when amicably disconnecting an upstream native MCP bridge session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FriendlyDisconnectReport {
+    pub backend: NativeMcpBackend,
+    pub disconnected: bool,
+    pub host_debugger_preserved: bool,
+    pub target_process_preserved: bool,
+    pub note: String,
+}
+
+/// Live managed session handle for an upstream native MCP server (`x64dbg-mcp`, `ghidra-mcp`, `r2mcp`).
+///
+/// Tracks five-layer observable readiness and enforces friendly detach on disconnect so disconnecting
+/// Craft Anything never kills the host debugger (x64dbg/Ghidra) or debugged target process.
+pub struct ManagedNativeMcpSession {
+    pub backend: NativeMcpBackend,
+    pub endpoint: Option<String>,
+    pub remote_mode: bool,
+    pub target_label: Option<String>,
+    pub layers: crate::capabilities::ObservableLayers,
+    pub discovered_tools: Vec<RemoteTool>,
+    pub security_advisories: Vec<String>,
+    client: Option<McpClient>,
+}
+
+impl ManagedNativeMcpSession {
+    /// Connect to a live upstream MCP server and record Layers 1–3 (`Installed -> Configured -> TransportConnected`).
+    pub fn connect(backend: NativeMcpBackend, server: &Server, endpoint: Option<String>, remote_mode: bool, timeout: Duration) -> Result<Self, ToolError> {
+        use crate::capabilities::{LayerState, ObservableLayers};
+        let mut client = McpClient::connect(backend.engine_id(), server, timeout)?;
+        let discovered_tools = client.list_tools(timeout).unwrap_or_default();
+        let mut security_advisories = Vec::new();
+        if backend == NativeMcpBackend::X64dbgMcp && remote_mode {
+            security_advisories.push(X64DBG_REMOTE_ZMQ_WARNING.to_string());
+        }
+        Ok(Self {
+            backend,
+            endpoint,
+            remote_mode,
+            target_label: None,
+            layers: ObservableLayers {
+                installed: true,
+                configured: true,
+                transport_connected: LayerState::Verified,
+                target_matched: LayerState::Unknown,
+                executed_verified: LayerState::Unknown,
+            },
+            discovered_tools,
+            security_advisories,
+            client: Some(client),
+        })
+    }
+
+    /// Create a tracked session wrapper from an already-constructed transport (for offline/unit testing).
+    pub fn from_transport(
+        backend: NativeMcpBackend,
+        transport: Box<dyn Transport>,
+        endpoint: Option<String>,
+        remote_mode: bool,
+        timeout: Duration,
+    ) -> Result<Self, ToolError> {
+        use crate::capabilities::{LayerState, ObservableLayers};
+        let mut client = McpClient::with_transport(backend.engine_id(), transport, timeout)?;
+        let discovered_tools = client.list_tools(timeout).unwrap_or_default();
+        let mut security_advisories = Vec::new();
+        if backend == NativeMcpBackend::X64dbgMcp && remote_mode {
+            security_advisories.push(X64DBG_REMOTE_ZMQ_WARNING.to_string());
+        }
+        Ok(Self {
+            backend,
+            endpoint,
+            remote_mode,
+            target_label: None,
+            layers: ObservableLayers {
+                installed: true,
+                configured: true,
+                transport_connected: LayerState::Verified,
+                target_matched: LayerState::Unknown,
+                executed_verified: LayerState::Unknown,
+            },
+            discovered_tools,
+            security_advisories,
+            client: Some(client),
+        })
+    }
+
+    /// Mark Layer 4 (`TargetMatched`) after verifying the active binary/process matches the session target.
+    pub fn mark_target_matched(&mut self, target_label: impl Into<String>, matched: bool) {
+        self.target_label = Some(target_label.into());
+        self.layers.target_matched = if matched { crate::capabilities::LayerState::Verified } else { crate::capabilities::LayerState::False };
+    }
+
+    /// Invoke an upstream MCP tool and, on success, record Layer 5 (`ExecutedVerified`).
+    pub fn call_tool(&mut self, name: &str, arguments: Value, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolError> {
+        let client = self
+            .client
+            .as_mut()
+            .ok_or_else(|| ToolError::new(ErrorCode::EngineMissing, format!("Native MCP session '{}' is already disconnected.", self.backend.engine_id())))?;
+        let result = client.call_tool(name, arguments, timeout, cancelled)?;
+        self.layers.executed_verified = crate::capabilities::LayerState::Verified;
+        Ok(result)
+    }
+
+    /// Friendly detach: closes ONLY our MCP transport/client handle without sending any terminate/kill
+    /// command to the host debugger (x64dbg/Ghidra) or the debugged target process.
+    pub fn disconnect_friendly(&mut self) -> FriendlyDisconnectReport {
+        let was_connected = self.client.take().is_some();
+        self.layers.transport_connected = crate::capabilities::LayerState::False;
+        FriendlyDisconnectReport {
+            backend: self.backend,
+            disconnected: was_connected,
+            host_debugger_preserved: true,
+            target_process_preserved: true,
+            note: format!("Detached MCP client from {} cleanly; host debugger and debugged target process were NOT terminated.", self.backend.engine_id()),
+        }
+    }
+
+    pub fn stage(&self) -> crate::capabilities::ReadinessStage {
+        self.layers.highest_stage(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

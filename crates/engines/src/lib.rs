@@ -15,12 +15,14 @@ pub mod frida;
 pub mod game;
 pub mod gdb;
 pub mod ghidra;
+pub mod ida;
 pub mod install;
 pub mod jadx;
 pub mod java;
 #[cfg(test)]
 mod known_roots_tests;
 pub mod mcp_client;
+pub mod native_workers;
 pub mod rizin;
 pub mod table;
 pub mod unidbg;

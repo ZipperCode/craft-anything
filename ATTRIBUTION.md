@@ -159,3 +159,17 @@ Thin Python/Java/Frida-JS workers embedded via `include_str!` and materialized o
 | `dex-repair-worker.py` | Offline Dalvik CodeItem restoration and DEX reconstruction worker | Copyright 2019 hanbinglengyue (FART project); Copyright 2026 reverse contributors | Adapted from FART offline repair workflow | Apache-2.0 |
 | `DexSearchBridge.java` | Thin reflection bridge for external LuckyPray/DexKit runtime | Craft Anything / reverse contributors | Clean Apache-2.0 wrapper (no LGPL DexKit core bundled) | Apache-2.0 |
 | `frida-worker.py`, `jni-api-metadata.json` | Frida session NDJSON worker and Android NDK JNI API metadata table | Craft Anything / reverse contributors | Clean-room NDK jni.h metadata & Frida helper | MIT OR Apache-2.0 |
+
+## Native embedded thin workers (`crates/engines/workers/native/`)
+
+Thin Python workers embedded via `include_str!` and materialized on demand into the managed engine store cache. No GPL/LGPL source code (such as FindCrypt plugin sources or signature databases) is vendored; external commercial or GPL/LGPL tools (IDA Pro, Hex-Rays, d810-ng, VMPDump, Mergen, NoVmp, SoFixer, capa, Triton, msynth, radare2, x64dbg, Ghidra) remain strictly optional external runtimes invoked through `craft_anything_platform::process`.
+
+| File | What | Copyright | Source | Licence |
+|---|---|---|---|---|
+| `ida-worker.py` | NDJSON idalib headless database worker (`idapro` / `ida_domain`) | Craft Anything / reverse contributors | Clean-room thin worker invoking user-installed idalib | MIT OR Apache-2.0 |
+| `elf-inspect-worker.py` | LIEF deep ELF segment/dynamic/relocation/constructor & SoFixer validation worker | Craft Anything / reverse contributors | Clean-room thin worker invoking external LIEF Python runtime | MIT OR Apache-2.0 |
+| `capability-inspect-worker.py` | Lossless capa JSON normalizer and RFC 6901 JSON Pointer tree builder | Craft Anything / reverse contributors | Clean-room Python standard-library worker for external Mandiant capa output | MIT OR Apache-2.0 |
+| `triton-analyze-worker.py` | Salwan trace replay and bounded Triton symbolic expression worker | Craft Anything / reverse contributors | Clean-room thin worker invoking external Triton (Apache-2.0) | MIT OR Apache-2.0 |
+| `native-recover-worker.py`, `native-recover-verify.py` | Bounded DSE exploration, handler slicing, path merge, and dual-execution/SMT verifier | Craft Anything / reverse contributors | Clean-room thin workers invoking external Triton / Z3 / llvmlite | MIT OR Apache-2.0 |
+| `deobfuscate-d810-worker.py` | Headless IDA 9+ / d810-ng microcode deobfuscation batch driver | Craft Anything / reverse contributors | Clean-room thin driver invoking user-installed IDA + d810-ng | MIT OR Apache-2.0 |
+| `deobfuscate-msynth-worker.py` | Safe AST-to-Miasm MBA simplification and Z3 SMT equivalence worker | Craft Anything / reverse contributors | Clean-room thin worker invoking external msynth / Miasm / Z3 | MIT |

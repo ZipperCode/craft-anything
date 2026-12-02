@@ -32,9 +32,9 @@ Specialized methodology for analyzing binaries protected by VMProtect (VMP 2.x/3
    - Inspect entrypoint and call stubs via `native_function_disassemble`, `native_bytes_show`, and `native_xrefs_list`.
    - Identify `push <key>; jmp <vm_entry>` patterns, mutated prologues, or VM handler dispatch tables, recording exact offsets with `core_hypothesis_record`.
 3. **Stage Separation: Unpacking vs. Semantics (G2-G3)**:
-   - Treat OEP dumping and IAT restoration as stage preparation that restores static analyzability; do not claim recovered business logic until virtualized handler semantics are analyzed and verified.
-   - Track any dynamic debugger/tracer session with `runtime_session_register` and bounded `runtime_session_events` (requires explicit operator consent).
+   - Treat OEP dumping and IAT restoration (`vmp_dump`, Windows x64 only, requiring `observed_oep: true`) as stage preparation that restores static analyzability; do not claim recovered business logic until virtualized handler semantics are analyzed and verified via `native_devirtualize` (`mergen` / `novmp`), `triton_analyze`, `native_recover`, or `deobfuscate_run` (`d810-ng` / `msynth`).
+   - Track any dynamic debugger/tracer session with `native_mcp_session`, `instruction_trace`, `runtime_session_register`, and bounded `runtime_session_events` (requires explicit operator consent).
 4. **Trace Coverage & Differential Verification (G3-G4)**:
-   - Trace analysis proves behavior only along executed trace paths; state unexercised branches explicitly as open unknowns (`core_unknown_add`) or unverified hypotheses.
-   - Validate recovered expressions or deobfuscated routines via differential verification across concrete boundary and random test vectors (`app_rebuild_claim_check` / `core_finding_record`).
+   - Trace analysis (`instruction_trace` -> `triton_analyze`) proves behavior only along executed trace paths; state unexercised branches explicitly as open unknowns (`core_unknown_add`) or unverified hypotheses.
+   - Validate recovered expressions or deobfuscated routines via `native_recover` (`verify` distinguishing `finite_vectors`, `smt_formal`, and dual machine-code comparison) and `app_rebuild_claim_check` / `core_finding_record`.
    - Record step outcomes and acceptance evidence in `core_workflow_step_record`; never mark acceptance satisfied from proxy or partial trace evidence alone.
