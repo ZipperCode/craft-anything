@@ -29,6 +29,9 @@ Specialized skill for analyzing web frontend bundles, Electron/ASAR apps, Source
    - For JavaScript/Electron apps, inspect with `js_app_map`, `js_electron_fuses_show`, and `core_archive_show` (for ASAR/ZIP).
    - For WebAssembly modules, run `formats_wasm_module_show` (and `formats_wasm_compare` for revisions).
    - For SQLite storage, run read-only `db_sqlite_show`.
+   - For declarative binary/protocol payload parsing and multi-sample field diffing, use `format_kaitai_inspect` (static candidate evidence).
+   - For multi-step protocol correlation modeling, explicit FSM validation, and origin-allowlisted sequential replay, use `protocol_sequence` and `network_replay` (strict `allowed_origins`, env/file credentials only, redacted outputs, `Unknown` on truncated response diffs).
+   - For finite-vector differential verification of reconstructed algorithms/signatures, use `algorithm_verify` (bounded to tested vectors, never claiming whole-domain equivalence).
 2. **SourceMap Recovery & Code Mapping (G1-G2)**:
    - Map minified coordinates back to original sources using `js_source_locate`.
    - Recover readable source files into artifacts via `js_sources_restore` or `web_scripts_save`.

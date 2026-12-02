@@ -135,6 +135,12 @@ pub mod native_elf_capa_tools;
 pub mod native_recover_tools;
 pub mod triton_trace_tools;
 pub mod vmp_tools;
+// Protocol sampling, Kaitai format inspection, app experiments, algorithm diff verification & cross-runtime analysis.
+pub mod algorithm_verify_tools;
+pub mod app_experiment_tools;
+pub mod format_kaitai_tools;
+pub mod network_replay_tools;
+pub mod runtime_analyze_tools;
 
 /// Every tool, in registration order.
 pub fn all() -> Vec<crate::ToolSpec> {
@@ -212,6 +218,11 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(triton_trace_tools::specs());
     v.extend(native_recover_tools::specs());
     v.extend(deobfuscate_tools::specs());
+    v.extend(format_kaitai_tools::specs());
+    v.extend(app_experiment_tools::specs());
+    v.extend(network_replay_tools::specs());
+    v.extend(algorithm_verify_tools::specs());
+    v.extend(runtime_analyze_tools::specs());
     v
 }
 

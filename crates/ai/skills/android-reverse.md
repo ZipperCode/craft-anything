@@ -26,7 +26,7 @@ Specialized skill for analyzing Android packages (`.apk`, `.aab`, `.dex`), Dalvi
 1. **Package, Manifest & Signing Triage (G0-G1)**:
    - Inspect container structure, unified binary/plaintext manifest semantics (permission inheritance, explicit empty permissions, exported/enabled tri-state, Deep Links, Network Security Config), and static JNI ELF exports with `android_package_inspect`, `android_package_show`, and `android_components_list`.
    - Read string/XML resources via `android_resources_read` and map app structure via `android_app_graph_build`.
-   - Detect embedded runtimes with `android_flutter_identify`, `android_dart_snapshot_show`, or `game_unity_code_names_show` (IL2CPP).
+   - Detect and analyze embedded cross-platform runtimes (React Native Hermes, Unity IL2CPP, Flutter Dart AOT) with `runtime_analyze`, alongside built-in `android_flutter_identify`, `android_dart_snapshot_show`, and `game_unity_code_names_show`.
 2. **Search-First Dalvik / Java Analysis & Bytecode Tooling (G1-G2)**:
    - Find candidate classes, methods, fields, callers, callees, and strings with `dex_search`, `android_classes_find`, and `android_class_users_find` before inspecting full classes.
    - Inspect targeted classes/methods via `android_class_show` and `android_method_show` (or `java_vineflower_decompile` / `android_jeb_decompile` when optional engines are ready).
@@ -41,6 +41,7 @@ Specialized skill for analyzing Android packages (`.apk`, `.aab`, `.dex`), Dalvi
    - Always pass an explicit device serial when multiple devices are attached (`dex_unpack` and Frida JNI tools refuse to guess devices).
    - Never run destructive resets (`pm clear`) or device mutations (`adb_app_install`, `adb_file_upload`, `frida_script_run`, `frida_jni_register`, `frida_native_functions`, `frida_jni_trace`, `dex_unpack`) without explicit operator consent.
    - Register live Frida/Unidbg/ADB observation sessions via `runtime_session_register` and record bounded events with `runtime_session_events`.
+   - For scoped device experiments (component invocation, ContentProvider queries, `run-as` extraction, WebView forwarding, TLS pinning checks, and owned mitmproxy capture), use `app_experiment` with explicit `serial` + `package`; treat observations as `pending_verification` until business impact is separately verified.
 5. **Security & Closure Discipline (G4)**:
    - Exported components (`android:exported="true"`) and `@JavascriptInterface` annotations are candidate entrypoints, not automatic vulnerabilities; verify reachability and concrete impact.
    - Close workflow steps via `core_workflow_step_record` with supporting evidence IDs; promote only verified conclusions via `core_knowledge_promote`.

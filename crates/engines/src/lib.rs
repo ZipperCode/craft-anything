@@ -23,6 +23,7 @@ pub mod java;
 mod known_roots_tests;
 pub mod mcp_client;
 pub mod native_workers;
+pub mod protocol_workers;
 pub mod rizin;
 pub mod table;
 pub mod unidbg;
