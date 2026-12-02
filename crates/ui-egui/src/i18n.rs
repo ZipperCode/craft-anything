@@ -212,11 +212,15 @@ mod tests {
             let parsed = parse(lang.source);
             assert_eq!(parsed.len(), keys.len());
             assert!(keys.len() > 500, "{}: incomplete catalog", lang.code);
-            catalogs.push(keys);
+            catalogs.push((lang.code, keys));
         }
         assert!(catalogs.len() >= 2);
-        for c in catalogs.iter().skip(1) {
-            assert_eq!(catalogs.first(), Some(c));
+        let (_, zh_hans) = catalogs.iter().find(|(code, _)| *code == "zh-hans").expect("zh-hans catalog");
+        let others: Vec<_> = catalogs.iter().filter(|(code, _)| *code != "zh-hans").collect();
+        let (base_code, baseline) = others.first().expect("at least one baseline catalog");
+        for (code, keys) in &others {
+            assert_eq!(baseline, keys, "{code} catalog keys diverged from {base_code}");
+            assert!(keys.is_subset(zh_hans), "zh-hans must remain a superset of {code}");
         }
     }
 

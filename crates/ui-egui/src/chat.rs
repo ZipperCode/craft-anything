@@ -2,15 +2,112 @@
 //! and the Experienced agent console share the renderer).
 
 use crate::i18n::{tr, trf};
-use crate::state::{ChatItem, ConsentAnswer, SubagentTrack};
+use crate::state::{CenterTab, ChatItem, ConsentAnswer, RightTab, SubagentTrack};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, evidence_ui, glossary, icons, widgets};
+use craft_anything_ai::raw::RawKind;
 use craft_anything_ai::receipt::{AcceptanceAuditStatus, DeliveryReceipt};
 use craft_anything_ai::{AgentEvent, PromptKind, PromptResponse};
 use craft_anything_engine::TargetKind;
 use egui::{Margin, RichText, Ui, Vec2};
 use serde_json::Value;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
+/// Default number of lines fetched per page when previewing a spilled tool output artifact.
+pub const ARTIFACT_PREVIEW_PAGE_LINES: usize = 200;
+/// Maximum UTF-8 bytes loaded into a single artifact preview page to keep rendering responsive.
+pub const ARTIFACT_PREVIEW_MAX_BYTES: usize = 24 * 1024;
+
+/// One paginated slice read from a spilled tool output file on a background worker thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactPage {
+    pub path: PathBuf,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub total_bytes: u64,
+    pub has_more: bool,
+    pub truncated_page: bool,
+    pub content: String,
+}
+
+/// UI state for the paginated spilled-artifact preview modal.
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactPreviewState {
+    pub path: Option<PathBuf>,
+    pub tool: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub total_bytes: u64,
+    pub has_more: bool,
+    pub truncated_page: bool,
+    pub content: String,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// Extract a spilled `artifact_path` from a `RawKind::ToolResult` JSON payload.
+pub fn extract_artifact_path(raw_text: &str) -> Option<PathBuf> {
+    let val: Value = serde_json::from_str(raw_text).ok()?;
+    let path = val.get("artifact_path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    Some(PathBuf::from(path))
+}
+
+/// Read one bounded page of lines from a spilled tool artifact on disk (run off the UI thread).
+pub fn read_artifact_page(path: &Path, start_line: usize, limit_lines: usize) -> Result<ArtifactPage, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Not a file: {}", path.display()));
+    }
+    let total_bytes = meta.len();
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let reader = BufReader::new(file);
+    let start = start_line.max(1);
+    let limit = limit_lines.clamp(1, 500);
+    let mut total_lines = 0usize;
+    let mut end_line = start.saturating_sub(1);
+    let mut content = String::new();
+    let mut truncated_page = false;
+    let mut page_full = false;
+
+    for line_res in reader.lines() {
+        let line = line_res.map_err(|e| format!("{}: {e}", path.display()))?;
+        total_lines = total_lines.saturating_add(1);
+        if total_lines < start || page_full {
+            continue;
+        }
+        if total_lines >= start.saturating_add(limit) {
+            page_full = true;
+            continue;
+        }
+        let extra = line.len().saturating_add(usize::from(!content.is_empty()));
+        if !content.is_empty() && content.len().saturating_add(extra) > ARTIFACT_PREVIEW_MAX_BYTES {
+            truncated_page = true;
+            page_full = true;
+            continue;
+        }
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        if line.len() > ARTIFACT_PREVIEW_MAX_BYTES {
+            let mut cut = ARTIFACT_PREVIEW_MAX_BYTES.min(line.len());
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            content.push_str(&line[..cut]);
+            truncated_page = true;
+            page_full = true;
+        } else {
+            content.push_str(&line);
+        }
+        end_line = total_lines;
+    }
+
+    let has_more = end_line < total_lines;
+    Ok(ArtifactPage { path: path.to_path_buf(), start_line: start, end_line, total_lines, total_bytes, has_more, truncated_page, content })
+}
 /// Fold one agent event into the conversation.
 pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
     match e {
@@ -25,7 +122,15 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
                 chat.push(ChatItem::Assistant { text, backend: None, streaming: true });
             }
         }
-        // For logs and the Raw tab, not the conversation.
+        // For logs and the Raw tab; ToolResult envelopes also carry spilled `artifact_path` handles.
+        AgentEvent::Raw { kind: RawKind::ToolResult, call_id: Some(cid), text } => {
+            if let Some(path) = extract_artifact_path(&text)
+                && let Some(ChatItem::Tool { artifact_path, .. }) =
+                    chat.iter_mut().rev().find(|i| matches!(i, ChatItem::Tool { call_id, .. } if *call_id == cid))
+            {
+                *artifact_path = Some(path);
+            }
+        }
         AgentEvent::Output { .. } | AgentEvent::Raw { .. } => {}
         AgentEvent::Status { text } => {
             if let Some(ChatItem::Status(s)) = chat.last_mut() {
@@ -36,7 +141,7 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
         }
         AgentEvent::ToolStarted { call_id, tool, .. } => {
             end_streaming(chat);
-            chat.push(ChatItem::Tool { call_id, tool, ok: None, summary: String::new(), evidence_id: None, evidence: None });
+            chat.push(ChatItem::Tool { call_id, tool, ok: None, summary: String::new(), evidence_id: None, evidence: None, artifact_path: None });
         }
         AgentEvent::ToolFinished { call_id, tool, ok, summary, evidence_id } => {
             let found = chat.iter_mut().rev().find_map(|i| match i {
@@ -49,7 +154,7 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
                     *s = summary;
                     *e = evidence_id;
                 }
-                None => chat.push(ChatItem::Tool { call_id, tool, ok: Some(ok), summary, evidence_id, evidence: None }),
+                None => chat.push(ChatItem::Tool { call_id, tool, ok: Some(ok), summary, evidence_id, evidence: None, artifact_path: None }),
             }
         }
         AgentEvent::ConsentNeeded { call_id, tool, title, explanation, subagent_id } => {
@@ -109,6 +214,7 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
 
 /// Update the live subagent progress list from an agent event.
 pub fn apply_subagent_event(subagents: &mut Vec<SubagentTrack>, e: &AgentEvent) {
+    const MAX_TOOL_HISTORY: usize = 64;
     match e {
         AgentEvent::SubagentStarted { id, name, task, skills } => {
             if let Some(existing) = subagents.iter_mut().find(|s| s.id == *id) {
@@ -116,6 +222,7 @@ pub fn apply_subagent_event(subagents: &mut Vec<SubagentTrack>, e: &AgentEvent) 
                 existing.task = task.clone();
                 existing.skills = skills.clone();
                 existing.status = "Running".into();
+                existing.cancelling = false;
                 existing.finished_ok = None;
             } else {
                 subagents.push(SubagentTrack {
@@ -125,16 +232,30 @@ pub fn apply_subagent_event(subagents: &mut Vec<SubagentTrack>, e: &AgentEvent) 
                     task: task.clone(),
                     status: "Running".into(),
                     tool: None,
+                    tool_history: Vec::new(),
+                    cancelling: false,
                     finished_ok: None,
                     summary: None,
                     evidence_ids: Vec::new(),
+                    expanded: false,
                 });
             }
         }
         AgentEvent::SubagentProgress { id, name, status, tool } => {
+            let entry = match tool {
+                Some(t) if !status.is_empty() => format!("{t} — {status}"),
+                Some(t) => t.clone(),
+                None => status.clone(),
+            };
             if let Some(existing) = subagents.iter_mut().find(|s| s.id == *id) {
                 existing.status = status.clone();
                 existing.tool = tool.clone();
+                if !entry.is_empty() && existing.tool_history.last().map(String::as_str) != Some(entry.as_str()) {
+                    if existing.tool_history.len() >= MAX_TOOL_HISTORY {
+                        existing.tool_history.remove(0);
+                    }
+                    existing.tool_history.push(entry);
+                }
             } else {
                 subagents.push(SubagentTrack {
                     id: id.clone(),
@@ -143,15 +264,19 @@ pub fn apply_subagent_event(subagents: &mut Vec<SubagentTrack>, e: &AgentEvent) 
                     task: String::new(),
                     status: status.clone(),
                     tool: tool.clone(),
+                    tool_history: if entry.is_empty() { Vec::new() } else { vec![entry] },
+                    cancelling: false,
                     finished_ok: None,
                     summary: None,
                     evidence_ids: Vec::new(),
+                    expanded: false,
                 });
             }
         }
         AgentEvent::SubagentFinished { id, name, ok, summary, evidence_ids, .. } => {
             if let Some(existing) = subagents.iter_mut().find(|s| s.id == *id) {
                 existing.status = if *ok { "Completed".into() } else { "Stopped".into() };
+                existing.cancelling = false;
                 existing.finished_ok = Some(*ok);
                 existing.summary = Some(summary.clone());
                 existing.evidence_ids = evidence_ids.clone();
@@ -163,9 +288,12 @@ pub fn apply_subagent_event(subagents: &mut Vec<SubagentTrack>, e: &AgentEvent) 
                     task: String::new(),
                     status: if *ok { "Completed".into() } else { "Stopped".into() },
                     tool: None,
+                    tool_history: Vec::new(),
+                    cancelling: false,
                     finished_ok: Some(*ok),
                     summary: Some(summary.clone()),
                     evidence_ids: evidence_ids.clone(),
+                    expanded: false,
                 });
             }
         }
@@ -328,6 +456,22 @@ pub fn conversation(app: &mut CraftApp, ui: &mut Ui, dense: bool) {
     let rest = Vec2::new(width, (ui.available_height() - comp_h - COMPOSER_GAP - ui.spacing().item_spacing.y).max(40.0));
     ui.allocate_ui_with_layout(rest, egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_min_height(rest.y);
+        ui.set_max_height(rest.y);
+        if !app.state.subagents.is_empty() {
+            let sub_cap = (rest.y * 0.65).clamp(72.0, 200.0);
+            let mut sub_actions = Vec::new();
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.vertical(|ui| {
+                    ui.set_width(max_w);
+                    egui::ScrollArea::vertical().id_salt("subagents-bar-scroll").max_height(sub_cap).show(ui, |ui| {
+                        subagents_bar(ui, &app.state.subagents, &mut sub_actions);
+                    });
+                });
+            });
+            apply_chat_actions(app, sub_actions);
+            ui.add_space(theme::space::XS);
+        }
         history(app, ui, dense, pad, max_w)
     });
     ui.add_space(COMPOSER_GAP);
@@ -361,14 +505,10 @@ fn history(app: &mut CraftApp, ui: &mut Ui, dense: bool, pad: f32, max_w: f32) {
             ui.add_space(pad);
             ui.vertical(|ui| {
                 ui.set_width(max_w);
-                if !app.state.subagents.is_empty() {
-                    subagents_bar(ui, &app.state.subagents);
-                    ui.add_space(theme::space::XS);
-                }
+                let mut actions = Vec::new();
                 if app.state.chat.is_empty() {
                     greeting(app, ui, dense);
                 }
-                let mut actions = Vec::new();
                 let beginner = app.beginner();
                 let last_proof = app.state.chat.iter().rposition(|i| matches!(i, ChatItem::Proof { .. }));
                 for (i, item) in app.state.chat.iter().enumerate() {
@@ -384,21 +524,38 @@ fn history(app: &mut CraftApp, ui: &mut Ui, dense: bool, pad: f32, max_w: f32) {
                         widgets::working(ui, "Working on your answer", None);
                     }
                 }
-                for a in actions {
-                    match a {
-                        ChatAction::Consent(id, ans) => app.answer_consent(&id, ans),
-                        ChatAction::Prompt(id, resp) => app.answer_interactive_prompt(&id, resp),
-                        ChatAction::OpenLog(path) => app.open_log(&path),
-                        ChatAction::AddBrain => {
-                            app.state.settings_open = true;
-                            app.state.settings_tab = crate::state::SettingsTab::Ai;
-                            app.detect_backends();
-                        }
-                    }
-                }
+                apply_chat_actions(app, actions);
             });
         });
     });
+}
+
+fn apply_chat_actions(app: &mut CraftApp, actions: Vec<ChatAction>) {
+    for a in actions {
+        match a {
+            ChatAction::Consent(id, ans) => app.answer_consent(&id, ans),
+            ChatAction::Prompt(id, resp) => app.answer_interactive_prompt(&id, resp),
+            ChatAction::CancelSubagent(id) => app.cancel_subagent(&id),
+            ChatAction::ToggleSubagentDetail(id) => {
+                if let Some(track) = app.state.subagents.iter_mut().find(|s| s.id == id) {
+                    track.expanded = !track.expanded;
+                }
+            }
+            ChatAction::SelectEvidence(id) => {
+                app.state.selected_evidence = Some(id);
+                app.state.right = RightTab::Evidence;
+                app.state.views.remove(&CenterTab::Result);
+                app.state.center = CenterTab::Result;
+            }
+            ChatAction::ExpandArtifact(path, tool) => app.open_artifact_preview(path, tool),
+            ChatAction::OpenLog(path) => app.open_log(&path),
+            ChatAction::AddBrain => {
+                app.state.settings_open = true;
+                app.state.settings_tab = crate::state::SettingsTab::Ai;
+                app.detect_backends();
+            }
+        }
+    }
 }
 
 fn greeting(app: &CraftApp, ui: &mut Ui, dense: bool) {
@@ -533,6 +690,10 @@ fn disabled_backend_recovery(app: &mut CraftApp, ui: &mut Ui) {
 enum ChatAction {
     Consent(String, ConsentAnswer),
     Prompt(String, PromptResponse),
+    CancelSubagent(String),
+    ToggleSubagentDetail(String),
+    SelectEvidence(String),
+    ExpandArtifact(PathBuf, String),
     AddBrain,
     OpenLog(std::path::PathBuf),
 }
@@ -564,8 +725,9 @@ fn steering_bar(app: &mut CraftApp, ui: &mut Ui) {
     );
 }
 
-/// Collapsible progress strip for concurrent subagents (name, loaded skills, live status, evidence).
-fn subagents_bar(ui: &mut Ui, subagents: &[SubagentTrack]) {
+/// Collapsible progress strip for concurrent subagents (name, loaded skills, live status,
+/// per-subagent Cancel button, expandable tool call trace, and clickable evidence links).
+fn subagents_bar(ui: &mut Ui, subagents: &[SubagentTrack], actions: &mut Vec<ChatAction>) {
     let t = Tokens::get(ui.ctx());
     let running = subagents.iter().filter(|s| s.finished_ok.is_none()).count();
     let title = if running > 0 {
@@ -583,26 +745,90 @@ fn subagents_bar(ui: &mut Ui, subagents: &[SubagentTrack]) {
                 .icon(widgets::disclosure_icon)
                 .show(ui, |ui| {
                     for s in subagents {
-                        ui.horizontal_wrapped(|ui| {
-                            let (icon, col) = match s.finished_ok {
-                                None => ("loader", t.accent),
-                                Some(true) => ("check", t.success),
-                                Some(false) => ("triangle-alert", t.danger),
-                            };
-                            icons::show(ui, icon, theme::icon::SM, col);
-                            ui.label(RichText::new(&s.name).font(theme::semibold(theme::CAPTION)).color(t.text));
-                            widgets::pill(ui, &s.id, t.text_faint, t.raised);
-                            for sk in &s.skills {
-                                widgets::pill(ui, sk, t.accent_ink, t.accent_soft);
-                            }
-                            ui.label(RichText::new(&s.status).size(theme::CAPTION).color(col));
-                            if let Some(tool) = &s.tool {
-                                ui.label(RichText::new(tool).font(theme::mono(theme::TINY)).color(t.text_dim));
-                            }
+                        ui.push_id(&s.id, |ui| {
+                            egui::Frame::new().fill(t.raised).corner_radius(t.r_sm()).inner_margin(theme::pad::FIELD_COMPACT).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let (icon, col) = match s.finished_ok {
+                                        None if s.cancelling => ("circle-stop", t.warning),
+                                        None => ("loader", t.accent),
+                                        Some(true) => ("check", t.success),
+                                        Some(false) => ("triangle-alert", t.danger),
+                                    };
+                                    icons::show(ui, icon, theme::icon::SM, col);
+                                    ui.label(RichText::new(&s.name).font(theme::semibold(theme::CAPTION)).color(t.text));
+                                    let has_details = !s.task.is_empty() || !s.tool_history.is_empty() || !s.evidence_ids.is_empty() || s.summary.is_some();
+                                    if has_details {
+                                        let icon = if s.expanded { "chevron-down" } else { "chevron-right" };
+                                        let resp = ui.add(
+                                            widgets::Button::new(widgets::ButtonKind::Secondary, "Subagent details")
+                                                .icon(Some(icon))
+                                                .size(theme::ControlSize::Small),
+                                        );
+                                        if resp.clicked() {
+                                            actions.push(ChatAction::ToggleSubagentDetail(s.id.clone()));
+                                        }
+                                    }
+                                    if s.finished_ok.is_none() {
+                                        let cancel_label = if s.cancelling { "Cancelling…" } else { "Cancel" };
+                                        let resp = ui
+                                            .add_enabled(
+                                                !s.cancelling,
+                                                widgets::Button::new(widgets::ButtonKind::Secondary, cancel_label).size(theme::ControlSize::Small),
+                                            )
+                                            .on_hover_text(trf("Cancel subagent {id}", &[("id", &s.id)]));
+                                        if resp.clicked() {
+                                            actions.push(ChatAction::CancelSubagent(s.id.clone()));
+                                        }
+                                    }
+                                    widgets::pill(ui, &s.id, t.text_faint, t.card);
+                                    for sk in &s.skills {
+                                        widgets::pill(ui, sk, t.accent_ink, t.accent_soft);
+                                    }
+                                    ui.label(RichText::new(tr(&s.status)).size(theme::CAPTION).color(col));
+                                    if let Some(tool) = &s.tool {
+                                        ui.label(RichText::new(tool).font(theme::mono(theme::TINY)).color(t.text_dim));
+                                    }
+                                });
+                                let has_details = !s.task.is_empty() || !s.tool_history.is_empty() || !s.evidence_ids.is_empty() || s.summary.is_some();
+                                if has_details && s.expanded {
+                                    ui.indent(("subagent-detail-body", &s.id), |ui| {
+                                        if !s.task.is_empty() {
+                                            ui.label(RichText::new(tr("Task")).font(theme::medium(theme::TINY)).color(t.text_faint));
+                                            ui.add(egui::Label::new(RichText::new(&s.task).size(theme::CAPTION).color(t.text)).wrap());
+                                            ui.add_space(theme::space::XXS);
+                                        }
+                                        if !s.tool_history.is_empty() {
+                                            ui.label(
+                                                RichText::new(trf("Tool trace ({n})", &[("n", &s.tool_history.len().to_string())]))
+                                                    .font(theme::medium(theme::TINY))
+                                                    .color(t.text_faint),
+                                            );
+                                            for (idx, step) in s.tool_history.iter().enumerate() {
+                                                ui.label(RichText::new(format!("{}. {step}", idx + 1)).font(theme::mono(theme::TINY)).color(t.text_dim));
+                                            }
+                                            ui.add_space(theme::space::XXS);
+                                        }
+                                        if let Some(summary) = &s.summary {
+                                            ui.add(egui::Label::new(RichText::new(summary).size(theme::CAPTION).color(t.text_dim)).wrap());
+                                            ui.add_space(theme::space::XXS);
+                                        }
+                                        if !s.evidence_ids.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(RichText::new(tr("Evidence:")).size(theme::TINY).color(t.text_faint));
+                                                for ev_id in &s.evidence_ids {
+                                                    let short = ev_id.get(..16).unwrap_or(ev_id);
+                                                    if widgets::link_text(ui, RichText::new(short).font(theme::mono(theme::TINY))).clicked() {
+                                                        actions.push(ChatAction::SelectEvidence(ev_id.clone()));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                            });
+                            ui.add_space(theme::space::XXS);
                         });
-                        if let Some(summary) = &s.summary {
-                            ui.add(egui::Label::new(RichText::new(summary).size(theme::TINY).color(t.text_dim)).wrap());
-                        }
                     }
                 });
         },
@@ -693,7 +919,7 @@ fn item_ui(ui: &mut Ui, item: &ChatItem, beginner: bool, dense: bool, open: bool
         ChatItem::Status(text) => {
             activity_row(ui, RichText::new(text).italics().color(t.text_dim).size(theme::CAPTION));
         }
-        ChatItem::Tool { tool, ok, summary, evidence, .. } => {
+        ChatItem::Tool { tool, ok, summary, evidence, artifact_path, .. } => {
             ui.horizontal_wrapped(|ui| {
                 let (icon, col) = match ok {
                     None => ("loader", t.text_faint),
@@ -710,6 +936,22 @@ fn item_ui(ui: &mut Ui, item: &ChatItem, beginner: bool, dense: bool, open: bool
                     ui.label(RichText::new(summary).color(t.text_dim).size(theme::CAPTION));
                 }
             });
+            if let Some(path) = artifact_path {
+                ui.add_space(theme::space::XXS);
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(ui, "file-code", theme::icon::SM, t.accent_ink);
+                    if widgets::secondary(ui, Some("external-link"), "Expand full artifact").clicked() {
+                        actions.push(ChatAction::ExpandArtifact(path.clone(), tool.clone()));
+                    }
+                    if widgets::secondary(ui, Some("copy"), "Copy path").clicked() {
+                        ui.ctx().copy_text(path.display().to_string());
+                    }
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                    if !name.is_empty() {
+                        ui.label(RichText::new(name).font(theme::mono(theme::TINY)).color(t.text_faint));
+                    }
+                });
+            }
             if let Some(e) = evidence {
                 ui.add_space(theme::space::XS);
                 evidence_ui::proof_card(ui, e, dense, false);
@@ -1019,6 +1261,87 @@ fn delivery_receipt_card(ui: &mut Ui, r: &DeliveryReceipt) {
                     ui.label(RichText::new(path.display().to_string()).font(theme::mono(theme::TINY)).color(t.text_faint));
                 }
             });
+    });
+}
+
+/// Modal: paginated preview of a spilled tool output artifact (chunked off the UI thread).
+pub fn artifact_preview_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
+    let t = Tokens::get(ui.ctx());
+    let p = &app.artifact_preview;
+    ui.horizontal_wrapped(|ui| {
+        icons::show(ui, "file-code", theme::icon::MD, t.accent_ink);
+        ui.label(theme::heading(tr("Spilled tool artifact"), theme::SECTION));
+        if !p.tool.is_empty() {
+            widgets::pill(ui, &p.tool, t.text_dim, t.raised);
+        }
+    });
+    if let Some(path) = &p.path {
+        ui.add_space(theme::space::XXS);
+        ui.add(egui::Label::new(RichText::new(path.display().to_string()).font(theme::mono(theme::TINY)).color(t.text_faint)).wrap());
+    }
+    ui.add_space(theme::space::XS);
+    if let Some(err) = &p.error {
+        ui.colored_label(t.danger, err);
+    } else if p.loading {
+        ui.horizontal(|ui| {
+            ui.add(widgets::Spinner::new().size(14.0).color(t.accent));
+            ui.label(RichText::new(tr("Loading…")).color(t.text_dim));
+        });
+    } else {
+        let stats = trf(
+            "Lines {start}–{end} of {total} · {size}",
+            &[
+                ("start", &p.start_line.to_string()),
+                ("end", &p.end_line.to_string()),
+                ("total", &p.total_lines.to_string()),
+                ("size", &crate::human_bytes(p.total_bytes as usize)),
+            ],
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(stats).font(theme::mono(theme::TINY)).color(t.text_dim));
+            if p.truncated_page {
+                widgets::pill(ui, "Page truncated to fit", t.warning, t.raised);
+            }
+        });
+        ui.add_space(theme::space::XS);
+        egui::Frame::new().fill(t.code_bg).stroke(egui::Stroke::new(1.0, t.card_border)).corner_radius(t.r()).inner_margin(theme::pad::FIELD_COMPACT).show(
+            ui,
+            |ui| {
+                egui::ScrollArea::both().id_salt("artifact-preview-scroll").max_height(380.0).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&p.content).font(theme::mono(theme::CAPTION)).color(t.text)).selectable(true));
+                });
+            },
+        );
+    }
+    ui.add_space(theme::space::SM);
+    let path_opt = app.artifact_preview.path.clone();
+    let can_prev = !app.artifact_preview.loading && app.artifact_preview.start_line > 1;
+    let can_next = !app.artifact_preview.loading && app.artifact_preview.has_more;
+    let prev_start = app.artifact_preview.start_line.saturating_sub(ARTIFACT_PREVIEW_PAGE_LINES).max(1);
+    let next_start = app.artifact_preview.end_line.saturating_add(1);
+    let page_copy = app.artifact_preview.content.clone();
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(can_prev, widgets::Button::new(widgets::ButtonKind::Secondary, "Previous page")).clicked()
+            && let Some(path) = path_opt.clone()
+        {
+            app.load_artifact_page(path, prev_start);
+        }
+        if ui.add_enabled(can_next, widgets::Button::new(widgets::ButtonKind::Secondary, "Next page")).clicked()
+            && let Some(path) = path_opt.clone()
+        {
+            app.load_artifact_page(path, next_start);
+        }
+        if widgets::secondary(ui, Some("copy"), "Copy page").clicked() {
+            ui.ctx().copy_text(page_copy);
+        }
+        if let Some(path) = path_opt
+            && widgets::secondary(ui, Some("copy"), "Copy path").clicked()
+        {
+            ui.ctx().copy_text(path.display().to_string());
+        }
+        if widgets::primary(ui, "Close").clicked() {
+            *close = true;
+        }
     });
 }
 

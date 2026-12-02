@@ -773,6 +773,16 @@ pub fn pill_sized(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, text_size: 
     resp
 }
 
+/// A clickable pill filter toggle (accessible button with selected state).
+pub fn selectable_pill(ui: &mut Ui, label: &str, selected: bool, t: &Tokens) -> bool {
+    let fg = if selected { t.accent_ink } else { t.text_dim };
+    let bg = if selected { t.accent_soft } else { t.raised };
+    let stroke = egui::Stroke::new(if selected { 1.25 } else { 1.0 }, if selected { t.accent } else { t.card_border });
+    let resp = ui.add(egui::Button::new(RichText::new(label).size(theme::TINY).color(fg)).fill(bg).stroke(stroke).corner_radius(t.r_sm()));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+    resp.clicked()
+}
+
 /// A status label as tall as a [`secondary`] button, with the same padding and corners, so it sits
 /// level with the buttons beside it in a row. [`pill`] stays the small one for running text.
 /// Takes a translated label, keeping the catalog lookup visible at the call site.

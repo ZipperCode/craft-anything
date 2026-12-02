@@ -188,6 +188,15 @@ const ACTIONS: &[Action] = &[
     a("answer_interactive_prompt",  "answer a structured interactive prompt from the agent",     UiOnly("interactive prompts belong to live UI conversations; headless callers pass parameters directly")),
     a("jump_to_locator",            "jump the workbench center view to an evidence locator",     UiOnly("navigation inside the workbench center pane")),
     a("trigger_re_quick_action",    "run a reverse-engineering context quick action on selection", Tool(&["core_finding_record", "core_hypothesis_record"])),
+
+    // ---- Reverse-engineering Workbench (Goal 11: Workflow creation/lineage, Subagent cancel, Artifact preview, Toolbox, Skills) -
+    a("create_workflow",            "create a new G0-G4 workflow from the modal form",           Tool(&["core_workflow_create"])),
+    a("register_workflow_lineage",  "register build or Split APK lineage on a workflow",         Tool(&["core_workflow_lineage_register"])),
+    a("cascade_evidence_refutation","refute evidence and cascade invalidation across workflows", Tool(&["core_workflow_refutation_cascade"])),
+    a("cancel_subagent",            "cancel a single running subagent from the Agent panel",     UiOnly("cancelling an in-flight subagent belongs to interactive sessions; the agent uses task_cancel")),
+    a("open_artifact_preview",      "preview a spilled tool output artifact in a modal",         UiOnly("a paginated UI viewer for spilled tool output; headless callers read the file via read_tool_artifact")),
+    a("open_toolbox_tool",          "open a reverse-engineering tool parameter form from Toolbox", Cli("tool <id>")),
+    a("refresh_skills",             "load built-in, user and workspace skills in the Skills tab", UiOnly("loads the skill catalog view; headless callers inspect skills via skill_reference_read")),
 ];
 
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.
@@ -251,6 +260,8 @@ const PLUMBING: &[(&str, &str)] = &[
     ("poll_run", "polling"), ("launch", "part of start_run: RunSet::start, the queue rebuild_start uses too"),
     ("thumb_ready", "a job's result"), ("thumb", "drawing"), ("refresh_side_panel", "a view tally"),
     ("previews", "drawing"), ("preview", "drawing"), ("preview_ready", "a job's result"),
+    ("run_refutation_cascade", "shared worker dispatch for cascade_workflow_refutation and cascade_evidence_refutation"),
+    ("load_artifact_page", "paginated background file reader for open_artifact_preview"),
 ];
 
 fn crate_dir() -> PathBuf {

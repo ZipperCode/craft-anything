@@ -178,6 +178,10 @@ fn rail(app: &mut CraftApp, ui: &mut Ui) {
         targets_list(app, ui);
         return;
     }
+    if kind == RailKind::Toolbox {
+        crate::toolbox_ui::show(app, ui);
+        return;
+    }
     if kind == RailKind::Saved {
         let fill = app.state.lists.remove(&kind).unwrap_or_default();
         saved_list(app, ui, &fill);
@@ -1032,7 +1036,7 @@ fn evidence_view(app: &mut CraftApp, ui: &mut Ui, e: &craft_anything_engine::evi
     let invalidated_by = invalidated.get(&e.id).map(String::as_str);
     let mut ev_action = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ev_action = evidence_ui::proof_card_with_actions(ui, e, true, true, invalidated_by);
+        ev_action = evidence_ui::proof_card_with_ledger(ui, e, &app.view.ledger, true, true, invalidated_by);
         ui.add_space(theme::space::MD);
         if let Some(code) = code_text(&e.result) {
             let _ = code_view(ui, code, t);
@@ -1048,22 +1052,33 @@ fn evidence_view(app: &mut CraftApp, ui: &mut Ui, e: &craft_anything_engine::evi
                 app.state.views.remove(&CenterTab::Result);
                 app.state.center = CenterTab::Result;
             }
+            evidence_ui::EvidenceAction::RefuteAndCascade(id) => app.cascade_evidence_refutation(id),
         }
     }
 }
 
 fn right(app: &mut CraftApp, ui: &mut Ui) {
-    let tabs = [("search", "Inspector"), ("shield-check", "Evidence"), ("circle-help", "Unknowns"), ("workflow", "Workflow"), ("book-open", "Knowledge")];
+    let tabs = [
+        ("search", "Inspector"),
+        ("shield-check", "Evidence"),
+        ("circle-help", "Unknowns"),
+        ("workflow", "Workflow"),
+        ("book-open", "Knowledge"),
+        ("sparkles", "Skills"),
+    ];
     let sel = match app.state.right {
         RightTab::Inspector => 0,
         RightTab::Evidence => 1,
         RightTab::Unknowns => 2,
         RightTab::Workflow => 3,
         RightTab::Knowledge => 4,
+        RightTab::Skills => 5,
     };
     if let Some(i) = tab_strip(ui, &tabs, sel) {
-        app.state.right =
-            [RightTab::Inspector, RightTab::Evidence, RightTab::Unknowns, RightTab::Workflow, RightTab::Knowledge].get(i).copied().unwrap_or_default();
+        app.state.right = [RightTab::Inspector, RightTab::Evidence, RightTab::Unknowns, RightTab::Workflow, RightTab::Knowledge, RightTab::Skills]
+            .get(i)
+            .copied()
+            .unwrap_or_default();
     }
     ui.add_space(theme::space::SM);
     match app.state.right {
@@ -1072,6 +1087,7 @@ fn right(app: &mut CraftApp, ui: &mut Ui) {
         RightTab::Unknowns => unknowns(app, ui),
         RightTab::Workflow => crate::workflow_ui::show(app, ui),
         RightTab::Knowledge => crate::knowledge_ui::show(app, ui),
+        RightTab::Skills => crate::skills_ui::show(app, ui),
     }
 }
 

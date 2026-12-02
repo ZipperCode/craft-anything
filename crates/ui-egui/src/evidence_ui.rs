@@ -4,10 +4,12 @@ use crate::i18n::{tr, trf};
 use crate::state::CenterTab;
 use crate::theme::{self, Tokens, confidence_color};
 use crate::{icons, widgets};
-use craft_anything_engine::evidence::{AssuranceLevel, CoverageStatus, Evidence, ExecutionBinding, NegativeSearchScope, QuantitativeRatio};
+use craft_anything_engine::evidence::{
+    AssuranceLevel, Authority, CoverageStatus, Evidence, ExecutionBinding, NegativeSearchScope, QuantitativeRatio, resolve_invalidated_ids,
+};
 use egui::{Margin, RichText, Ui};
 use serde_json::Value;
-
+use std::collections::{BTreeMap, BTreeSet};
 /// Parsed reverse-engineering locator extracted from an evidence location string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLocator {
@@ -35,8 +37,160 @@ impl ParsedLocator {
 pub enum EvidenceAction {
     JumpToLocator { locator: ParsedLocator, tab: CenterTab },
     SelectEvidence(String),
+    RefuteAndCascade(String),
 }
 
+/// One structured node in an evidence record's multi-step inference / derivation tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InferenceNode {
+    pub evidence_id: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub basis: Vec<String>,
+    pub limitations: Vec<String>,
+    pub invalidated_by: Option<String>,
+    pub children: Vec<InferenceNode>,
+}
+
+fn authority_label(a: Authority) -> &'static str {
+    match a {
+        Authority::OriginalFiles => "Original files",
+        Authority::OurRun => "Our run",
+        Authority::EarlierRecord => "Earlier record",
+        Authority::OutsideService => "Outside service",
+        Authority::Reasoning => "Reasoning",
+    }
+}
+
+/// Build a collapsible multi-step inference chain tree for `root` from its linked evidence
+/// lineage (`root.links` resolved against `ledger`) and any explicit `result["inference_chain"]`
+/// nodes. Guards against cycles and bounds recursion depth.
+pub fn build_inference_chain(root: &Evidence, ledger: &[Evidence]) -> Vec<InferenceNode> {
+    const MAX_DEPTH: usize = 8;
+    let by_id: BTreeMap<&str, &Evidence> = ledger.iter().map(|e| (e.id.as_str(), e)).collect();
+    let invalidated = resolve_invalidated_ids(ledger.iter());
+    let mut visited = BTreeSet::new();
+    visited.insert(root.id.as_str());
+
+    let mut nodes = Vec::new();
+    if let Some(arr) = root.result.get("inference_chain").and_then(Value::as_array) {
+        for item in arr.iter().take(64) {
+            if let Some(node) = parse_result_inference_node(item, 0, MAX_DEPTH) {
+                nodes.push(node);
+            }
+        }
+    }
+    for link_id in &root.links {
+        nodes.push(build_link_node(link_id, &by_id, &invalidated, &mut visited, 1, MAX_DEPTH));
+    }
+    nodes
+}
+
+fn parse_result_inference_node(v: &Value, depth: usize, max_depth: usize) -> Option<InferenceNode> {
+    let obj = v.as_object()?;
+    let title = obj
+        .get("title")
+        .or_else(|| obj.get("step"))
+        .or_else(|| obj.get("claim"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Inference step")
+        .to_string();
+    let summary = obj.get("summary").or_else(|| obj.get("detail")).or_else(|| obj.get("conclusion")).and_then(Value::as_str).unwrap_or("").to_string();
+    let evidence_id = obj.get("evidence_id").and_then(Value::as_str).map(str::to_string);
+    let mut basis = Vec::new();
+    if let Some(b) = obj.get("basis").and_then(Value::as_str)
+        && !b.trim().is_empty()
+    {
+        basis.push(b.trim().to_string());
+    } else if let Some(arr) = obj.get("basis").and_then(Value::as_array) {
+        for b in arr.iter().filter_map(Value::as_str).take(12) {
+            if !b.trim().is_empty() {
+                basis.push(b.trim().to_string());
+            }
+        }
+    }
+    if let Some(arr) = obj.get("evidence_ids").and_then(Value::as_array) {
+        for id in arr.iter().filter_map(Value::as_str).take(12) {
+            basis.push(id.to_string());
+        }
+    }
+    let limitations: Vec<String> = obj
+        .get("limitations")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).take(12).collect())
+        .unwrap_or_default();
+    let children = if depth < max_depth {
+        obj.get("children")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().take(32).filter_map(|c| parse_result_inference_node(c, depth + 1, max_depth)).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Some(InferenceNode { evidence_id, title, summary, basis, limitations, invalidated_by: None, children })
+}
+
+fn build_link_node<'a>(
+    link_id: &'a str,
+    by_id: &BTreeMap<&'a str, &'a Evidence>,
+    invalidated: &BTreeMap<String, String>,
+    visited: &mut BTreeSet<&'a str>,
+    depth: usize,
+    max_depth: usize,
+) -> InferenceNode {
+    if !visited.insert(link_id) {
+        return InferenceNode {
+            evidence_id: Some(link_id.to_string()),
+            title: tr("Cyclic evidence link"),
+            summary: link_id.to_string(),
+            basis: Vec::new(),
+            limitations: Vec::new(),
+            invalidated_by: invalidated.get(link_id).cloned(),
+            children: Vec::new(),
+        };
+    }
+    let node = match by_id.get(link_id).copied() {
+        Some(ev) => {
+            let mut basis = vec![tr(ev.confidence.plain_label()), tr(authority_label(ev.authority))];
+            if let Some(lvl) = ev.assurance_level {
+                let label = match lvl {
+                    AssuranceLevel::StaticCandidate => "Static candidate",
+                    AssuranceLevel::DynamicCallObservation => "Dynamic call observation",
+                    AssuranceLevel::AlgorithmRecovery => "Algorithm recovery",
+                    AssuranceLevel::IndependentReproduction => "Independent reproduction",
+                };
+                basis.push(tr(label));
+            }
+            let children = if depth < max_depth {
+                ev.links.iter().map(|child| build_link_node(child, by_id, invalidated, visited, depth + 1, max_depth)).collect()
+            } else {
+                Vec::new()
+            };
+            InferenceNode {
+                evidence_id: Some(ev.id.clone()),
+                title: nice_operation(&ev.operation),
+                summary: ev.summary.clone(),
+                basis,
+                limitations: ev.limitations.iter().map(|l| l.message.clone()).collect(),
+                invalidated_by: invalidated.get(&ev.id).cloned(),
+                children,
+            }
+        }
+        None => InferenceNode {
+            evidence_id: Some(link_id.to_string()),
+            title: tr("Linked evidence"),
+            summary: link_id.to_string(),
+            basis: Vec::new(),
+            limitations: Vec::new(),
+            invalidated_by: invalidated.get(link_id).cloned(),
+            children: Vec::new(),
+        },
+    };
+    visited.remove(link_id);
+    node
+}
 fn parse_hex_token(s: &str) -> Option<u64> {
     let trimmed = s.trim().trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}'));
     let hex = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))?;
@@ -151,6 +305,12 @@ pub fn proof_card(ui: &mut Ui, e: &Evidence, dense: bool, open: bool) {
 /// Interactive proof card that also renders AssuranceLevel, ExecutionBinding, refutations/links,
 /// and clickable address locators that jump into Disassembly / Pseudo-C / Hex.
 pub fn proof_card_with_actions(ui: &mut Ui, e: &Evidence, dense: bool, open: bool, invalidated_by: Option<&str>) -> Option<EvidenceAction> {
+    proof_card_with_ledger(ui, e, &[], dense, open, invalidated_by)
+}
+
+/// Interactive proof card with full ledger context for collapsible `InferenceChain` tree rendering
+/// and one-click "Refute & cascade" workflow invalidation.
+pub fn proof_card_with_ledger(ui: &mut Ui, e: &Evidence, ledger: &[Evidence], dense: bool, open: bool, invalidated_by: Option<&str>) -> Option<EvidenceAction> {
     let mut action = None;
     let t = Tokens::get(ui.ctx());
     let col = confidence_color(Some(e.confidence));
@@ -196,7 +356,7 @@ pub fn proof_card_with_actions(ui: &mut Ui, e: &Evidence, dense: bool, open: boo
             .default_open(open)
             .icon(widgets::disclosure_icon)
             .show(ui, |ui| {
-                if let Some(a) = details(ui, e, &t) {
+                if let Some(a) = details(ui, e, ledger, &t) {
                     action = Some(a);
                 }
             });
@@ -204,8 +364,14 @@ pub fn proof_card_with_actions(ui: &mut Ui, e: &Evidence, dense: bool, open: boo
     action
 }
 
-fn details(ui: &mut Ui, e: &Evidence, t: &Tokens) -> Option<EvidenceAction> {
+fn details(ui: &mut Ui, e: &Evidence, ledger: &[Evidence], t: &Tokens) -> Option<EvidenceAction> {
     let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if widgets::secondary(ui, Some("triangle-alert"), "Refute & cascade").clicked() {
+            action = Some(EvidenceAction::RefuteAndCascade(e.id.clone()));
+        }
+    });
+    ui.add_space(theme::space::XS);
     if let Some(binding) = &e.execution_binding {
         render_execution_binding(ui, binding, t);
         ui.add_space(theme::space::SM);
@@ -225,6 +391,23 @@ fn details(ui: &mut Ui, e: &Evidence, t: &Tokens) -> Option<EvidenceAction> {
                 let short = id.get(..18).unwrap_or(id);
                 if widgets::link_text(ui, RichText::new(format!("! {short}")).font(theme::mono(theme::CAPTION)).color(t.danger)).clicked() {
                     action = Some(EvidenceAction::SelectEvidence(id.clone()));
+                }
+            }
+        });
+        ui.add_space(theme::space::SM);
+    }
+    let chain = build_inference_chain(e, ledger);
+    if !chain.is_empty() {
+        egui::CollapsingHeader::new(
+            RichText::new(trf("Inference chain ({n})", &[("n", &chain.len().to_string())])).font(theme::medium(theme::CAPTION)).color(t.accent_ink),
+        )
+        .id_salt(("inference-chain", &e.id))
+        .default_open(true)
+        .icon(widgets::disclosure_icon)
+        .show(ui, |ui| {
+            for (idx, node) in chain.iter().enumerate() {
+                if let Some(a) = render_inference_node(ui, node, idx, 0, t) {
+                    action = Some(a);
                 }
             }
         });
@@ -337,6 +520,65 @@ fn details(ui: &mut Ui, e: &Evidence, t: &Tokens) -> Option<EvidenceAction> {
                 json_tree(ui, "result", &e.result, 0);
             });
         });
+    action
+}
+
+fn render_inference_node(ui: &mut Ui, node: &InferenceNode, idx: usize, depth: usize, t: &Tokens) -> Option<EvidenceAction> {
+    let mut action = None;
+    ui.push_id((depth, idx, &node.title, &node.evidence_id), |ui| {
+        egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(1.0, t.card_border)).corner_radius(t.r_sm()).inner_margin(theme::pad::FIELD_COMPACT).show(
+            ui,
+            |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    icons::show(
+                        ui,
+                        if node.invalidated_by.is_some() { "triangle-alert" } else { "list-tree" },
+                        theme::icon::SM,
+                        if node.invalidated_by.is_some() { t.danger } else { t.accent_ink },
+                    );
+                    ui.label(RichText::new(&node.title).font(theme::semibold(theme::CAPTION)).color(t.text));
+                    for b in &node.basis {
+                        widgets::pill(ui, b, t.text_dim, t.card);
+                    }
+                    if node.invalidated_by.is_some() {
+                        badge_chip(ui, "triangle-alert", "Invalidated", t.danger, t);
+                    }
+                    if let Some(id) = &node.evidence_id {
+                        let short = id.get(..14).unwrap_or(id);
+                        if widgets::link_text(ui, RichText::new(short).font(theme::mono(theme::TINY))).clicked() {
+                            action = Some(EvidenceAction::SelectEvidence(id.clone()));
+                        }
+                    }
+                });
+                if !node.summary.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&node.summary).size(theme::CAPTION).color(t.text_dim)).wrap());
+                }
+                for lim in &node.limitations {
+                    ui.horizontal_top(|ui| {
+                        icons::show(ui, "info", theme::icon::SM, t.warning);
+                        ui.add(egui::Label::new(RichText::new(lim).size(theme::TINY).color(t.warning)).wrap());
+                    });
+                }
+                if !node.children.is_empty() {
+                    egui::CollapsingHeader::new(
+                        RichText::new(trf("Derived from ({n})", &[("n", &node.children.len().to_string())])).size(theme::TINY).color(t.accent_ink),
+                    )
+                    .id_salt(("inf-children", depth, idx))
+                    .default_open(depth < 2)
+                    .icon(widgets::disclosure_icon)
+                    .show(ui, |ui| {
+                        for (c_idx, child) in node.children.iter().enumerate() {
+                            if let Some(a) = render_inference_node(ui, child, c_idx, depth + 1, t) {
+                                action = Some(a);
+                            }
+                        }
+                    });
+                }
+            },
+        );
+        ui.add_space(theme::space::XXS);
+    });
     action
 }
 

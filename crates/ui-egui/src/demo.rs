@@ -158,7 +158,7 @@ pub fn fill_ask(app: &mut CraftApp) {
     app.state.backend = Some("Claude".into());
     app.state.chat = vec![
         ChatItem::User("How does the % key work?".into()),
-        ChatItem::Tool { call_id: "c1".into(), tool: "native_strings_browse".into(), ok: Some(true), summary: "Found the word \"percent\" next to a function.".into(), evidence_id: None, evidence: None },
+        ChatItem::Tool { call_id: "c1".into(), tool: "native_strings_browse".into(), ok: Some(true), summary: "Found the word \"percent\" next to a function.".into(), evidence_id: None, evidence: None, artifact_path: None },
         ChatItem::Assistant {
             text: "Short version: **% just divides by 100.**\n\nWhen you press the key, the program runs one small function. It reads the number on the display, divides it by 100, and puts the answer back on screen. There's no special maths library involved.\n\n- The function sits right next to the other key handlers.\n- It's only a few bytes of code, so there's nothing hidden.".into(),
             backend: Some("Claude".into()),
@@ -196,7 +196,7 @@ pub fn fill_workbench(app: &mut CraftApp) {
     app.state.backend = Some("Claude".into());
     app.state.chat = vec![
         ChatItem::User("Where is the update check called from?".into()),
-        ChatItem::Tool { call_id: "x1".into(), tool: "native_function_callers_list".into(), ok: Some(true), summary: "1 caller: main+0x8c".into(), evidence_id: None, evidence: None },
+        ChatItem::Tool { call_id: "x1".into(), tool: "native_function_callers_list".into(), ok: Some(true), summary: "1 caller: main+0x8c".into(), evidence_id: None, evidence: None, artifact_path: None },
         ChatItem::Assistant { text: "`check_for_updates` (0x401cf0) is called once, from `main` at 0x4010bc, after the window opens. It calls `http_get` with the URL string at offset 0x78.".into(), backend: Some("Claude".into()), streaming: false },
     ];
 }

@@ -42,10 +42,12 @@ pub mod schema_form;
 pub mod sessions_ui;
 pub mod settings_ui;
 pub mod sidebar;
+pub mod skills_ui;
 pub mod slash;
 pub mod state;
 pub mod theme;
 pub mod titlebar;
+pub mod toolbox_ui;
 pub mod usage;
 pub mod widgets;
 pub mod workbench;
@@ -362,12 +364,20 @@ pub enum Done {
         workflows: Result<Vec<craft_anything_engine::workflow::WorkflowRecord>, String>,
         artifacts: Vec<craft_anything_engine::workspace_artifacts::WorkspaceArtifactRecord>,
     },
-    /// Result of a workflow mutation or recovery diagnosis.
+    /// Result of a workflow mutation, refutation cascade, or recovery diagnosis.
     WorkflowAction {
         result: Result<String, String>,
         recovery: Option<(String, String, Box<craft_anything_engine::workflow::RecoveryPlan>)>,
+        cascade: Option<Box<craft_anything_engine::workflow::CascadeRefutationReport>>,
+        select_workflow_id: Option<String>,
     },
-    /// Verified knowledge search results (`core_knowledge_search`).
+    /// Paginated slice loaded from a spilled tool output artifact on disk.
+    ArtifactPage(Result<chat::ArtifactPage, String>),
+    /// Loaded skill catalog (`Workspace > User > Builtin`) and summaries for the Skills panel.
+    SkillsCatalog {
+        catalog: Vec<craft_anything_ai::skills::SkillDoc>,
+        summaries: Vec<craft_anything_ai::skills::SkillSummary>,
+    },
     KnowledgeSearch(Result<Vec<craft_anything_engine::knowledge::KnowledgeSearchHit>, String>),
     /// Knowledge audit report (`core_knowledge_audit`).
     KnowledgeAudit(Result<craft_anything_engine::knowledge::KnowledgeAuditReport, String>),
@@ -762,6 +772,12 @@ pub struct CraftApp {
     pub sessions: sessions_ui::SessionsPanelState,
     /// Settings -> Engines "Capabilities & Engines" readiness matrix and install flow (`setup_*`).
     pub capabilities: settings_ui::CapabilitiesUiState,
+    /// Left-rail Visual Reverse-Engineering Toolbox state and parameter modal error.
+    pub toolbox: toolbox_ui::ToolboxPanelState,
+    /// Right-pane Skill Manager catalog and preview state.
+    pub skills: skills_ui::SkillsPanelState,
+    /// Spilled tool output artifact preview modal state.
+    pub artifact_preview: chat::ArtifactPreviewState,
 }
 
 impl CraftApp {
@@ -891,6 +907,9 @@ impl CraftApp {
             knowledge: Default::default(),
             sessions: Default::default(),
             capabilities: Default::default(),
+            toolbox: Default::default(),
+            skills: Default::default(),
+            artifact_preview: Default::default(),
         };
         // A config.toml that couldn't be read or set aside is said here, where the person is
         // looking, and not only in the log: every save is refused until it's fixed.
@@ -1583,7 +1602,7 @@ impl CraftApp {
         // A stale snapshot (the session was busy) would pick the old target's tool; the
         // workbench asks again each frame while the list is idle.
         // Saved findings come from the evidence, so they show with nothing open too.
-        if kind == RailKind::Targets || (self.view.active.is_none() && kind != RailKind::Saved) || self.view_dirty {
+        if matches!(kind, RailKind::Targets | RailKind::Toolbox) || (self.view.active.is_none() && kind != RailKind::Saved) || self.view_dirty {
             return;
         }
         if matches!(self.state.lists.get(&kind), None | Some(Fill::Idle)) {
@@ -1962,6 +1981,74 @@ impl CraftApp {
         self.log(false, format!("Steering sent: {trimmed}"));
     }
 
+    /// Cancel a single running subagent by ID without stopping the parent conversation.
+    pub fn cancel_subagent(&mut self, subagent_id: &str) {
+        let signalled = self.conversation.as_ref().is_some_and(|c| c.cancel_subagent(subagent_id));
+        if let Some(track) = self.state.subagents.iter_mut().find(|s| s.id == subagent_id) {
+            track.cancelling = true;
+            if signalled {
+                track.tool_history.push(tr("Cancellation requested"));
+            }
+        }
+        if signalled {
+            self.toast(i18n::trf("Cancellation requested for {id}", &[("id", subagent_id)]), false);
+        }
+    }
+
+    /// Open the paginated modal preview for a spilled tool output artifact file.
+    pub fn open_artifact_preview(&mut self, path: PathBuf, tool: String) {
+        self.artifact_preview = chat::ArtifactPreviewState { path: Some(path.clone()), tool, loading: true, ..Default::default() };
+        self.state.modal = Some(state::Modal::ArtifactPreview);
+        self.load_artifact_page(path, 1);
+    }
+
+    /// Load one paginated slice of a spilled tool output artifact on a background worker thread.
+    pub fn load_artifact_page(&mut self, path: PathBuf, start_line: usize) {
+        self.artifact_preview.path = Some(path.clone());
+        self.artifact_preview.loading = true;
+        self.artifact_preview.error = None;
+        self.jobs.spawn("Read spilled artifact", false, move |_| {
+            let res = chat::read_artifact_page(&path, start_line, chat::ARTIFACT_PREVIEW_PAGE_LINES);
+            Ok(Done::ArtifactPage(res))
+        });
+    }
+
+    /// Open the Toolbox parameter form modal for `tool_id` (or execute immediately if parameterless).
+    pub fn open_toolbox_tool(&mut self, tool_id: &str) {
+        let Some(spec) = self.engine.registry().get(tool_id) else {
+            self.toast(i18n::trf("Unknown tool: {id}", &[("id", tool_id)]), true);
+            return;
+        };
+        let schema = (spec.input_schema)();
+        let fields = schema_form::fields(&schema);
+        self.toolbox.form_error = None;
+        self.toolbox.form_values.clear();
+        if let Some(tgt) = self.view.active_target() {
+            let path_str = tgt.path.display().to_string();
+            for f in &fields {
+                if matches!(f.name.as_str(), "input_path" | "target_path" | "apk_path" | "path" | "binary_path" | "file_path" | "dex_path") {
+                    self.toolbox.form_values.insert(f.name.clone(), path_str.clone());
+                }
+            }
+        }
+        self.state.modal = Some(state::Modal::ToolForm { tool_id: tool_id.to_string() });
+    }
+
+    /// Reload the merged Skill catalog (`Workspace > User > Builtin`) on a background worker thread.
+    pub fn refresh_skills(&mut self) {
+        if self.skills.loading {
+            return;
+        }
+        self.skills.loading = true;
+        let ws_root = self.view_project_root.clone().or_else(|| self.workspace.as_ref().map(|w| w.root.clone())).or_else(|| std::env::current_dir().ok());
+        let cfg_dir = self.engine.try_session().map(|s| s.config_dir().to_path_buf());
+        self.jobs.spawn("Load skills catalog", false, move |_| {
+            let roots = skills_ui::discovery_roots(ws_root, cfg_dir);
+            let (catalog, summaries) = skills_ui::load_catalog_snapshot(&roots);
+            Ok(Done::SkillsCatalog { catalog, summaries })
+        });
+    }
+
     /// Answer a structured interactive prompt (`AgentEvent::InteractivePrompt`).
     pub fn answer_interactive_prompt(&mut self, request_id: &str, response: craft_anything_ai::PromptResponse) {
         for item in &mut self.state.chat {
@@ -2139,7 +2226,7 @@ impl CraftApp {
                 Ok(_) => Ok(format!("Waived criterion {criterion_id}")),
                 Err(e) => Err(e.message),
             };
-            Ok(Done::WorkflowAction { result, recovery: None })
+            Ok(Done::WorkflowAction { result, recovery: None, cascade: None, select_workflow_id: None })
         });
     }
 
@@ -2168,22 +2255,121 @@ impl CraftApp {
                 Ok(_) => Ok(format!("Approved dependency {dependency_id} for delivery")),
                 Err(e) => Err(e.message),
             };
-            Ok(Done::WorkflowAction { result, recovery: None })
+            Ok(Done::WorkflowAction { result, recovery: None, cascade: None, select_workflow_id: None })
+        });
+    }
+
+    /// Create a new G0–G4 workflow from the modal form (`core_workflow_create`).
+    pub fn create_workflow(&mut self, draft: workflow_ui::WorkflowCreateDraft) {
+        let target_path = self.view.active_target().map(|t| t.path.display().to_string());
+        let target_sha = self.view.active_target().map(|t| t.sha256.clone());
+        let params = match workflow_ui::build_create_params(&draft, target_path.as_deref(), target_sha.as_deref()) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.workflow.error = Some(msg);
+                return;
+            }
+        };
+        self.workflow.busy_action = true;
+        self.workflow.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Create workflow", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone());
+            match engine.call("core_workflow_create", params, opts) {
+                Ok(out) => {
+                    let val = match out {
+                        ToolOutput::Value(v) => v,
+                        ToolOutput::Evidence(e) => e.result,
+                    };
+                    let id = val.get("workflow").and_then(|w| w.get("id")).or_else(|| val.get("id")).and_then(Value::as_str).map(str::to_string);
+                    Ok(Done::WorkflowAction { result: Ok(tr("Workflow created")), recovery: None, cascade: None, select_workflow_id: id })
+                }
+                Err(e) => Ok(Done::WorkflowAction { result: Err(e.message), recovery: None, cascade: None, select_workflow_id: None }),
+            }
+        });
+    }
+
+    /// Register build or Split APK lineage on a workflow (`core_workflow_lineage_register`).
+    pub fn register_workflow_lineage(&mut self, workflow_id: String, draft: workflow_ui::WorkflowLineageDraft) {
+        let params = match workflow_ui::build_lineage_params(&workflow_id, &draft) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.workflow.error = Some(msg);
+                return;
+            }
+        };
+        self.workflow.busy_action = true;
+        self.workflow.error = None;
+        let engine = self.engine.clone();
+        self.jobs.spawn("Register build lineage", true, move |j| {
+            let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone());
+            let result = match engine.call("core_workflow_lineage_register", params, opts) {
+                Ok(_) => Ok(tr("Lineage registered")),
+                Err(e) => Err(e.message),
+            };
+            Ok(Done::WorkflowAction { result, recovery: None, cascade: None, select_workflow_id: Some(workflow_id) })
         });
     }
 
     /// Run refutation cascade check across a workflow (`core_workflow_refutation_cascade`).
     pub fn cascade_workflow_refutation(&mut self, workflow_id: String) {
+        self.run_refutation_cascade(Some(workflow_id), Vec::new());
+    }
+
+    /// Trigger refutation cascade from an Evidence proof card (`core_workflow_refutation_cascade`)
+    /// across all project workflows and open the Workflow panel to display affected steps and
+    /// invalidated acceptance criteria.
+    pub fn cascade_evidence_refutation(&mut self, evidence_id: String) {
+        self.state.right = state::RightTab::Workflow;
+        self.run_refutation_cascade(None, vec![evidence_id]);
+    }
+
+    fn run_refutation_cascade(&mut self, workflow_id: Option<String>, refuted_evidence_ids: Vec<String>) {
         self.workflow.busy_action = true;
         self.workflow.error = None;
         let engine = self.engine.clone();
         self.jobs.spawn("Check workflow refutations", true, move |j| {
             let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
-            let result = match engine.call("core_workflow_refutation_cascade", json!({ "workflow_id": workflow_id }), opts) {
-                Ok(_) => Ok("Refutation cascade updated".into()),
-                Err(e) => Err(e.message),
-            };
-            Ok(Done::WorkflowAction { result, recovery: None })
+            let mut params = json!({ "refuted_evidence_ids": refuted_evidence_ids });
+            if let Some(wf_id) = &workflow_id {
+                params["workflow_id"] = json!(wf_id);
+            }
+            match engine.call("core_workflow_refutation_cascade", params, opts) {
+                Ok(out) => {
+                    let val = match out {
+                        ToolOutput::Value(v) => v,
+                        ToolOutput::Evidence(e) => e.result,
+                    };
+                    let report = val
+                        .get("report")
+                        .cloned()
+                        .and_then(|r| serde_json::from_value::<craft_anything_engine::workflow::CascadeRefutationReport>(r).ok())
+                        .or_else(|| {
+                            let reports: Vec<craft_anything_engine::workflow::CascadeRefutationReport> = val
+                                .get("reports")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|r| serde_json::from_value::<craft_anything_engine::workflow::CascadeRefutationReport>(r.clone()).ok())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            reports
+                                .iter()
+                                .find(|r| !r.reopened_steps.is_empty() || !r.reopened_criteria.is_empty() || !r.failed_build_ids.is_empty())
+                                .or_else(|| reports.first())
+                                .cloned()
+                        });
+                    let select_id = report.as_ref().map(|r| r.workflow_id.clone()).or(workflow_id);
+                    Ok(Done::WorkflowAction {
+                        result: Ok(tr("Refutation cascade updated")),
+                        recovery: None,
+                        cascade: report.map(Box::new),
+                        select_workflow_id: select_id,
+                    })
+                }
+                Err(e) => Ok(Done::WorkflowAction { result: Err(e.message), recovery: None, cascade: None, select_workflow_id: None }),
+            }
         });
     }
 
@@ -2210,9 +2396,14 @@ impl CraftApp {
                     };
                     let plan = val.get("plan").cloned().and_then(|p| serde_json::from_value::<craft_anything_engine::workflow::RecoveryPlan>(p).ok());
                     let msg = if apply { format!("Applied recovery for {step_id}") } else { format!("Recovery plan ready for {step_id}") };
-                    Ok(Done::WorkflowAction { result: Ok(msg), recovery: plan.map(|p| (workflow_id, step_id, Box::new(p))) })
+                    Ok(Done::WorkflowAction {
+                        result: Ok(msg),
+                        recovery: plan.map(|p| (workflow_id, step_id, Box::new(p))),
+                        cascade: None,
+                        select_workflow_id: None,
+                    })
                 }
-                Err(e) => Ok(Done::WorkflowAction { result: Err(e.message), recovery: None }),
+                Err(e) => Ok(Done::WorkflowAction { result: Err(e.message), recovery: None, cascade: None, select_workflow_id: None }),
             }
         });
     }
@@ -2236,7 +2427,7 @@ impl CraftApp {
                 Ok(_) => Ok("Cleaned selected artifacts".into()),
                 Err(e) => Err(e.message),
             };
-            Ok(Done::WorkflowAction { result, recovery: None })
+            Ok(Done::WorkflowAction { result, recovery: None, cascade: None, select_workflow_id: None })
         });
     }
 
@@ -2671,10 +2862,16 @@ impl CraftApp {
                     Err(err) => self.workflow.error = Some(err),
                 }
             }
-            Done::WorkflowAction { result, recovery } => {
+            Done::WorkflowAction { result, recovery, cascade, select_workflow_id } => {
                 self.workflow.busy_action = false;
                 if let Some((wf_id, step_id, plan)) = recovery {
                     self.workflow.recovery_plans.insert((wf_id, step_id), *plan);
+                }
+                if let Some(report) = cascade {
+                    self.workflow.last_cascade = Some(*report);
+                }
+                if let Some(id) = select_workflow_id {
+                    self.workflow.selected_id = Some(id);
                 }
                 match result {
                     Ok(msg) => {
@@ -2687,6 +2884,31 @@ impl CraftApp {
                         self.toast(err, true);
                     }
                 }
+            }
+            Done::ArtifactPage(res) => {
+                self.artifact_preview.loading = false;
+                match res {
+                    Ok(page) => {
+                        self.artifact_preview.path = Some(page.path);
+                        self.artifact_preview.start_line = page.start_line;
+                        self.artifact_preview.end_line = page.end_line;
+                        self.artifact_preview.total_lines = page.total_lines;
+                        self.artifact_preview.total_bytes = page.total_bytes;
+                        self.artifact_preview.has_more = page.has_more;
+                        self.artifact_preview.truncated_page = page.truncated_page;
+                        self.artifact_preview.content = page.content;
+                        self.artifact_preview.error = None;
+                    }
+                    Err(err) => {
+                        self.artifact_preview.error = Some(err);
+                    }
+                }
+            }
+            Done::SkillsCatalog { catalog, summaries } => {
+                self.skills.loading = false;
+                self.skills.loaded = true;
+                self.skills.catalog = catalog;
+                self.skills.summaries = summaries;
             }
             Done::KnowledgeSearch(res) => {
                 self.knowledge.loading = false;

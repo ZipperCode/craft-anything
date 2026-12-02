@@ -141,6 +141,28 @@ fn chinese_startup_language_menu_and_saved_selection() {
         existing.get_by_label(label);
         existing.get_by_value(native);
     }
+    i18n::set_language("zh-hans");
+    assert_eq!(i18n::language(), "zh-hans");
+    for key in [
+        "Sessions",
+        "Home / Rebuild",
+        "Workflow",
+        "Knowledge",
+        "Skills",
+        "Toolbox",
+        "Capabilities & Engines",
+        "New workflow",
+        "Register lineage",
+        "Build & Split APK lineage",
+        "Refute & cascade",
+        "Inference chain ({n})",
+        "Delivery receipt",
+        "Expand full artifact",
+        "Subagents ({total})",
+    ] {
+        let translated = i18n::tr(key);
+        assert_ne!(translated, key, "zh-hans must translate `{key}`");
+    }
     i18n::set_language("unsupported-locale");
     assert_eq!(i18n::language(), "en");
     assert_eq!(i18n::tr("Settings"), "Settings");

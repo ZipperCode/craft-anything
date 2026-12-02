@@ -174,7 +174,6 @@ Bounded symbolic recovery, handler slicing, path merge & dual verification
 Canonical radare2 / Rizin binary inspection
 Capabilities & Engines
 Cascade evidence refutation
-Check refutation cascade
 Clean selected artifacts…
 Clean workspace artifacts
 Clear selection
@@ -320,3 +319,99 @@ Workspace artifacts
 by {id}
 {n} active
 {n} stale
+ABI
+Affected steps ({n}): {list}
+All
+Android native G0–G4 workflow orchestrator
+Auto-matched
+Back to SKILL.md
+Build & Split APK lineage
+Cancel subagent {id}
+Cancellation requested
+Cancellation requested for {id}
+Clear the filter or place custom SKILL.md files in .agents/skills/ or ~/.craft-anything/skills/.
+Configure
+Copy page
+Copy path
+Cyclic evidence link
+Delivery scope
+Derived from ({n})
+Dynamic reverse-engineering evidence normalizer & binder
+Embedded built-in skill
+Expand full artifact
+Experiment scope
+Gate blockers ({n})
+Goal
+Inference chain ({n})
+Initial acceptance criteria
+Initial acceptance criteria (one per line)
+Invalidated acceptance criteria ({n}): {list}
+Invalidated builds ({n}): {list}
+Invalidated evidence:
+JavaScript hook preset library & generator
+Lineage registered
+Lines {start}–{end} of {total} · {size}
+Multi-dimensional offline static triage
+New workflow
+Next page
+No blockers on this gate.
+No build or Split APK lineage registered yet.
+No matching tools
+No skills match
+No workflow steps or acceptance criteria were invalidated.
+Offline Android packer & protection fingerprinter
+Offline security & secret scanner (mandatory redaction)
+Original SHA-256
+Original SHA-256 is required.
+Page truncated to fit
+Parent SHA-256
+Parent SHA-256 (optional, defaults to original)
+Patches: {active} active, {retired} retired
+Path to modified APK, Split APK base, or binary
+Persistent browser reverse session manager
+Previous page
+Read-only Windows host process/module/window observer
+References:
+Refresh skills
+Refutation cascade result
+Refutation cascade updated
+Refute & cascade
+Register lineage
+Requires Deep mode to run.
+Run reverse-engineering Python script
+Run tool
+Scope
+Search reverse tools
+Search reverse tools...
+Search skills
+Search skills or references...
+Show all gates
+Skills
+Spilled tool artifact
+Split APK package-set.json path
+Split APK package-set.json path (optional)
+Subagent details
+Target artifact path
+Target artifact path is required.
+Target kind
+Task
+This tool requires Deep mode. Switch to Deep mode in the title bar before running.
+Title
+Tool trace ({n})
+Toolbox
+Try another keyword or clear the group filter.
+Unknown tool: {id}
+WebSocket frame capture observer & protocol analyzer
+What should this workflow prove or recover?
+Windows Minidump & Linux ELF Core dump inspector
+Workflow created
+Workflow goal
+Workflow title
+Workflow title is required.
+e.g. Analyze APK signature verification
+e.g. Confirm JNI registration target\nVerify decrypted payload matches capture
+{done}/{total} steps
+{n} blocker(s)
+{n} matched
+{n} splits
+Needs direct evidence

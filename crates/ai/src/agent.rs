@@ -2483,6 +2483,9 @@ impl Conversation for ApiConversation {
             self.steering.lock().unwrap_or_else(PoisonError::into_inner).push_back(trimmed.to_string());
         }
     }
+    fn cancel_subagent(&self, subagent_id: &str) -> bool {
+        self.subagents.cancel_one(subagent_id)
+    }
     fn stop(&mut self) {
         self.stop.stop();
         self.cancel.lock().unwrap_or_else(PoisonError::into_inner).cancel();

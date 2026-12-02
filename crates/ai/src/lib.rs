@@ -644,6 +644,12 @@ pub trait Conversation: Send {
     fn steer(&mut self, guidance: &str) {
         let _ = guidance;
     }
+    /// Cancel a single running subagent by its ID without stopping the parent conversation.
+    /// Returns `true` when a running subagent matched and was signalled to stop.
+    fn cancel_subagent(&self, subagent_id: &str) -> bool {
+        let _ = subagent_id;
+        false
+    }
     fn stop(&mut self);
     fn is_busy(&self) -> bool;
 }

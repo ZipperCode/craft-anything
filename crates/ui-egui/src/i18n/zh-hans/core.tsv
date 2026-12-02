@@ -1544,3 +1544,522 @@ Stop Ghidra's analysis	停止 Ghidra 的分析
 
 # Saved-builder notice: English until native-speaker review.
 The AI chosen for this project ({saved}) is turned off or no longer set up. {used} builds instead.	The AI chosen for this project ({saved}) is turned off or no longer set up. {used} builds instead.
+
+# Goal 8-11 Workbench, reverse-engineering & complete Simplified Chinese coverage
+Open in its own window	在独立窗口中打开
+Copy these lines	复制这些行
+Wrap long lines	自动换行
+Drag to change the height	拖动以调整高度
+{name}: build activity	{name}：构建活动
+{name} is turned off. Turn it on or choose another AI.	{name} 已关闭。请开启它或选择其他 AI。
+Choose another AI	选择其他 AI
+Requests per minute	每分钟请求数
+Set request rate	设置请求速率
+Set to 0 for no limit.	设为 0 表示不限制。
+Enter a whole number, or 0 for no limit.	请输入整数，设为 0 表示不限制。
+Builder's tools	构建器工具
+Auto: building tools only below a 64k window, every tool from there.	自动：64k 上下文窗口以下仅启用构建工具，以上启用全部工具。
+Auto: every tool, as this AI is a paid service.	自动：启用全部工具（该 AI 为付费服务）。
+Change a builder's tools	更改构建器工具
+That folder's name has characters Craft Anything can't read. Pick another folder.	该文件夹名称包含 Craft Anything 无法读取的字符，请选择其他文件夹。
+Does the site show more once you're signed in?	登录后该网站是否会显示更多内容？
+Sign in to this site	登录此网站
+A browser window opens: sign in there yourself, then close it. Craft Anything never sees your password. The sign-in is kept on this computer and used when this site is studied.	将打开一个浏览器窗口：请自行登录然后关闭窗口。Craft Anything 不会获取你的密码，登录态仅保存在本机，用于后续分析该网站。
+Sign in in the browser window that opened, then close it.	请在打开的浏览器窗口中登录，完成后将其关闭。
+Stop waiting	停止等待
+Finish signing in to the site first.	请先完成该网站的登录。
+Couldn't sign in to the site.	无法登录此网站。
+The sign-in window was closed. Studies of this site will use what it saved.	登录窗口已关闭，后续分析此网站将复用已保存的登录态。
+Your sign-in was saved, but the site still asks you to sign in. Sign in again and choose "remember me" if the site offers it.	登录态已保存，但网站仍要求登录。请重新登录，若网站提供“记住我”选项请勾选。
+Your sign-in was saved, but opening the site again to check it didn't work.	登录态已保存，但重新打开网站验证时失败。
+The sign-in window was open too long, so it was closed. What it had saved is kept.	登录窗口打开超时并已自动关闭，已保存的数据仍会保留。
+Stopped waiting for the sign-in window. What it had saved is kept.	已停止等待登录窗口，已保存的数据仍会保留。
+Stopped the sign-in.	已停止登录。
+From your request:	来自你的请求：
+A sign-in is saved for this site, and studies of it use it.	已为此网站保存登录态，分析时将自动使用。
+The window opens with the saved sign-in; what you leave when you close it replaces it. To use another account, sign out on the site there first.	窗口将以已保存的登录态打开，关闭时的状态会覆盖旧记录。如需切换账号，请先在网站内退出登录。
+Forget the saved sign-in	清除已保存的登录态
+Studies of this site start signed out again.	此后分析该网站将以未登录状态开始。
+Forgot the saved sign-in. Studies of this site start signed out again.	已清除保存的登录态，后续分析该网站将重新以未登录状态开始。
+No sign-in was saved, so there was nothing to forget.	未保存任何登录态，无需清除。
+Couldn't forget the sign-in.	无法清除已保存的登录态。
+Wait until the new project is made.	请等待新项目创建完成。
+This project's usage record couldn't be read, so what its builds spent isn't known.	无法读取此项目的用量记录，因此未知构建消耗。
+Arguments in square brackets must be a list of quoted words, like ["--port", "8080"]. Or leave out the brackets and separate them with spaces.	方括号内的参数必须是带引号的字符串列表，例如 ["--port", "8080"]；也可去掉方括号直接用空格分隔。
+Search project files	搜索项目文件
+Starts it and reads its tools, without adding it.	启动该插件并读取其工具列表，不会将其添加到配置。
+Test a plugin	测试插件
+It answered, with no tools.	插件已响应，但未提供工具。
+It answered with {n} tools: {names}.	插件已响应，提供 {n} 个工具：{names}。
+The plugin's test failed.	插件测试失败。
+This run used {tokens}, {cost}.	本次运行消耗 {tokens}，费用 {cost}。
+This run used {tokens}. Its cost isn't known: not every turn reported its own.	本次运行消耗 {tokens}。费用未知：并非每一轮都上报了费用。
+This run's builder didn't report how many tokens it used.	本次运行的构建器未上报 Token 消耗。
+Take a sound out of an Unreal game	从虚幻引擎游戏中提取音频
+Hold to the floor	保持在底部
+{program} (or its path on {host})	{program}（或其在 {host} 上的路径）
+Chat AI	对话 AI
+Use for chat	用于对话
+Builder for a new run: {name}	新运行的构建器：{name}
+No builder available for a new run.	暂无可用于新运行的构建器。
+Builds aren't counted while this record can't be read.	在该记录无法读取期间，不会统计构建用量。
+Set it aside and count again	归档旧记录并重新计数
+Moves usage.json aside as usage.unreadable.json in the project folder and starts a new record. Builds from now on are counted; earlier ones aren't included.	将项目目录中的 usage.json 另存为 usage.unreadable.json 并新建统计文件。此后仅统计新的构建，不包含更早记录。
+Count the usage again	重新统计用量
+Set aside as usage.unreadable.json. Builds are counted again from now.	已另存为 usage.unreadable.json，现已开始重新统计构建用量。
+Couldn't set the usage record aside.	无法归档用量记录。
+at least {n}	至少 {n}
+Counted again since an unreadable usage record was set aside (usage.unreadable.json): earlier builds aren't included.	因旧的不可读记录已归档为 usage.unreadable.json，已重新开始统计：不包含更早的构建。
+Count a project's usage again	重新统计项目用量
+A newer version of Ghidra is available.	发现新版 Ghidra 可用。
+Needs a newer Java	需要更新版本的 Java
+Install incomplete	安装不完整
+Unsupported version	不支持的版本
+Get Ghidra {version}	获取 Ghidra {version}
+Ghidra's install is incomplete.	Ghidra 安装不完整。
+An older Ghidra is installed and still works. Craft Anything can bring Ghidra {version} and the Java runtime it needs (about {mb} MB) in beside it, in its own folder. Nothing else on your computer changes.	已安装的旧版 Ghidra 仍可正常工作。Craft Anything 可在独立目录中并存安装 Ghidra {version} 及所需 Java 运行时（约 {mb} MB），不会影响系统其他配置。
+Your reply to ‘{question}’ is saved, but its delivery isn't confirmed: {reply}	你对“{question}”的回复已保存，但尚未确认送达：{reply}
+Retry these words while the question is still waiting. If it has ended, keep them for your next message.	若该提问仍在等待，可重试发送此内容；若已结束，请留作下一条消息发送。
+Delivery status couldn't be confirmed: {reason}	无法确认送达状态：{reason}
+Send the answer	发送回答
+Read the conversation	读取对话
+Reading the conversation	正在读取对话
+Sending your answer…	正在发送回答…
+UI scale	界面缩放
+UI scale percentage	界面缩放比例
+Reset UI scale	重置界面缩放
+{name} can't be attached: a message takes videos up to 100 MB.	无法附加 {name}：单条消息仅支持不超过 100 MB 的视频。
+Attach pictures or videos	附加图片或视频
+Pictures and videos	图片与视频
+Videos	视频
+Attach pictures or videos (or drop them here; paste pictures)	附加图片或视频（也可拖放至此，或粘贴图片）
+The builder gets videos as files, not as pictures of their frames.	构建器将以原始文件形式接收视频，而非抽帧图片。
+(1 video attached)	（已附加 1 个视频）
+({n} videos attached)	（已附加 {n} 个视频）
+(1 picture and 1 video attached)	（已附加 1 张图片和 1 个视频）
+({n} pictures and 1 video attached)	（已附加 {n} 张图片和 1 个视频）
+(1 picture and {n} videos attached)	（已附加 1 张图片和 {n} 个视频）
+({p} pictures and {v} videos attached)	（已附加 {p} 张图片和 {v} 个视频）
+Copy this entry	复制此条目
+Longer than shown here: Copy takes all of it.	内容超出预览长度，点击复制可获取完整内容。
+Nothing here with these filters.	当前筛选条件下暂无内容。
+Nothing recorded yet	暂无记录
+Show the Raw tab	显示原始报文标签页
+What an AI is sent and sends back shows here as it happens: messages, tool calls with their JSON, tool results and summaries. Secrets are hidden. It stays on this computer.	实时展示发送给 AI 与返回的数据：消息、工具调用 JSON、工具结果与摘要。敏感凭据已自动隐藏，且仅保留在本机。
+cut to fit	已截断显示
+failed	失败
+showing the newest {n}	仅显示最新 {n} 条
+streaming	流式输出中
+succeeded	成功
+{n} entries, {kb} KB kept	共 {n} 条，保留 {kb} KB
+{n} older ones let go	已释放 {n} 条更早记录
+Free models have their own daily request limits and can be busy.	免费模型通常有每日请求上限，且可能较繁忙。
+This model can't call tools, so builds ask it in plain text, which works less well.	该模型不支持工具调用，构建过程只能以纯文本交互，效果会受限。
+Its context window is only {tokens} tokens, so long builds may not fit.	其上下文窗口仅为 {tokens} tokens，较长的构建任务可能超出容量。
+{n} models found, {free} free	发现 {n} 个模型，其中 {free} 个免费
+free	免费
+no tools	无工具调用
+Coding agents	编程智能体
+Many sign in with your own subscription, so no key is needed.	多数支持使用个人订阅账号直接登录，无需 API 密钥。
+An API key, billed per use, or a model server such as llama.cpp.	按量计费的 API 密钥，或本地模型服务（如 llama.cpp）。
+Nothing can build yet: install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once (many sign in with your own subscription, so no API key is needed), or add an API key below.	当前尚无可用的构建引擎：请安装 Claude Code、Codex 或 Gemini CLI 等编程智能体并登录一次（多数支持订阅免密钥），或在下方添加 API 密钥。
+Install a coding agent such as Claude Code, Codex or Gemini CLI and sign in to it once, then press Look again. Many sign in with your own subscription, so no API key is needed. Or add any engine that speaks the OpenAI API, such as llama.cpp, or a hosted service with its key.	请安装 Claude Code、Codex 或 Gemini CLI 等编程智能体并完成一次登录，然后点击“重新检测”（多数支持订阅免密钥）。也可添加兼容 OpenAI API 的本地或托管服务。
+Building needs a coding agent on this computer (Claude Code, Codex or Gemini CLI: install one and sign in to it once in its own window). Many sign in with your own subscription, so no API key is needed. Or add an AI with an API key. Craft Anything never sees your account.	构建功能需要本机安装编程智能体（如 Claude Code、Codex 或 Gemini CLI，请在独立终端中登录一次；多数支持订阅免密钥），或配置带 API 密钥的 AI。Craft Anything 不会访问你的账号凭据。
+Nothing found yet. We look for coding agents (Claude Code, Codex, Gemini CLI: many need no API key once you sign in), API keys and local model servers (llama.cpp, LM Studio). One on another port or computer can be added on the Custom endpoint tab.	暂未检测到可用模型。系统会扫描编程智能体（Claude Code、Codex、Gemini CLI）、API 密钥及本地模型服务（llama.cpp、LM Studio）。其他端口或主机可在“自定义端点”中添加。
+Subscription sign-in	订阅登录
+Your own server	自建服务器
+The app's own sign-in	应用内置登录
+Uses your plan's limits; requests aren't billed to an API key.	使用你的订阅套餐额度，不按 API 密钥计费。
+Each request is billed to the key's account.	每次请求均按密钥对应账户计费。
+Runs on a server you control; no account is billed.	运行在你可控的服务器上，不产生云端账户费用。
+Uses whatever the app is signed in with: a plan or a key. Check it to find out which.	复用该应用当前已登录的方式（订阅或密钥），检测后可查看详情。
+Account: {account}	账号：{account}
+Saved findings by kind	按类别查看已保存发现
+No saved findings yet	暂无已保存发现
+What tools find is saved here; nothing runs again to show it.	工具产出的发现都会保存在这里，查看时不会重复执行。
+Ask about this	针对此项提问
+Attached: {what}	已附加：{what}
+Remove the attachment	移除附件
+Extracted by	提取引擎
+No separate AI	不单独指定 AI
+The builder takes what it needs itself.	由构建器自行提取所需内容。
+After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI.	分析完成后，该 AI 负责为构建器提取游戏原始素材文件。此设置对所有项目生效（同“设置 → AI”中的提取配置）。
+unknown version	未知版本
+the folder set in Settings → Engines	“设置 → 引擎”中配置的目录
+the engine store	引擎缓存库
+a standard install folder	标准安装目录
+an unpacked copy	解压副本
+Ghidra {version}: {path}, from {source}.	Ghidra {version}：{path}（来源：{source}）。
+Some searches didn't finish, so something may be missing: {searches}.	部分扫描尚未完成，可能遗漏结果：{searches}。
+coding agents other than OpenCode	除 OpenCode 外的其他编程智能体
+the server at {address}	位于 {address} 的服务器
+A written reason is required to approve a dependency for delivery.	批准交付级依赖必须填写书面理由。
+A written reason is required to waive an acceptance criterion.	豁免验收条件必须填写书面理由。
+Acceptance details	验收明细
+All kinds	全部类型
+All sources	全部来源
+Analyze Hermes, Unity IL2CPP, and Flutter Blutter runtimes	分析 Hermes、Unity IL2CPP 与 Flutter Blutter 运行时
+Analyze with Unidbg / Triton	使用 Unidbg / Triton 分析
+Apply recovery	执行恢复
+Apply to chat	带入对话
+Approval reason (required)	审批理由（必填）
+Approve	批准
+Approve dependency for delivery	批准交付级依赖
+Approve for delivery	批准用于交付
+Approve for delivery…	批准交付…
+Approved.	已批准。
+Attempts {used}/{max}	尝试 {used}/{max}
+Audit	审计
+Audit knowledge store	审计知识库
+Audit: {checked} checked · {stale} stale · {dups} duplicate groups	审计结果：已检 {checked} 项 · 过期 {stale} 项 · 重复组 {dups} 组
+Behavioral capability identification via Mandiant capa	使用 Mandiant capa 识别行为能力
+Bound	已绑定工作流
+Bounded symbolic recovery, handler slicing, path merge & dual verification	有界符号恢复、Handler 切片、路径合并与双重验证
+Canonical radare2 / Rizin binary inspection	标准 radare2 / Rizin 二进制分析
+Capabilities & Engines	能力与引擎矩阵
+Cascade evidence refutation	级联证据证伪检查
+Clean selected artifacts…	清理选中产物…
+Clean workspace artifacts	清理工作区产物
+Clear selection	清空选择
+Click to jump in Workbench; right-click to choose Disassembly, Pseudo-C or Hex	点击在工作台跳转；右键可选择反汇编、伪代码或十六进制视图
+Confirm and install	确认并安装
+Confirm artifact cleanup	确认产物清理
+Confirm waiver	确认豁免
+Create a G0–G4 workflow through the agent or Command palette (core_workflow_create) to track gates, acceptance criteria and recovery plans.	通过智能体、命令面板或点击下方按钮创建 G0–G4 工作流，跟踪门禁状态、验收条件与恢复计划。
+Create workflow	创建工作流
+Deep ELF inspection via LIEF (constructors, dynamic, relocations, address map)	基于 LIEF 深度解析 ELF（构造段、动态表、重定位与地址映射）
+Deep-analyze with Agent	交由智能体深度分析
+Delete named artifacts	删除指定产物
+Delivery receipt	交付回执
+Denied.	已拒绝。
+Denied: {val}	已拒绝：{val}
+Deny	拒绝
+Dependencies (experiment vs delivery)	依赖项（实验级 vs 交付级）
+Device-scoped Android app experiment & proxy capture lifecycle	设备级 Android 应用实验与代理抓包生命周期管理
+Diagnose recovery	诊断恢复方案
+Disconnect	安全断开
+Dismiss plan	收起方案
+Dynamic instruction trace capture (QBDI / Frida Stalker)	动态指令轨迹采集（QBDI / Frida Stalker）
+Dynamic sessions (Frida, CDP, DAP, IDA, Ghidra, Unidbg) appear here with live event streams and restore plans.	动态调试与分析会话（Frida、CDP、DAP、IDA、Ghidra、Unidbg）及其事件流和恢复计划将显示在此处。
+ELF / Android .so memory dump & SoFixer structural repair	ELF / Android .so 内存转储与 SoFixer 结构修复
+Enter your response…	请输入回复内容…
+Event stream	事件流
+Evidence:	证据：
+Execution binding	执行绑定
+Experiment approval never grants delivery authorization. Confirming below explicitly authorizes this dependency for Delivery scope (cannot override disallowed dependencies).	实验级批准不代表交付授权。下方确认将显式授权该依赖用于交付阶段（无法覆盖被禁止的依赖）。
+Explain why this criterion is explicitly waived…	请说明豁免该验收条件的具体原因…
+Explain why this dependency is authorized for delivery…	请说明授权该依赖进入交付阶段的原因…
+Failure attribution	失败归因
+Fallback: {chain}	降级链：{chain}
+Finite-vector differential algorithm verification	有限向量差分算法验证
+Five-layer readiness across reverse-engineering scenarios. Select missing dependencies to preview an install plan before installing.	按逆向场景展示五层就绪状态。勾选缺失依赖即可先预览安装计划，再确认执行。
+Frida / JNI trace	Frida / JNI 追踪
+Generate Frida Hook / JNI trace	生成 Frida Hook / JNI 追踪脚本
+HB #{n}	心跳 #{n}
+Heartbeat	刷新心跳
+Heartbeat runtime session	刷新运行时会话心跳
+Home / Rebuild	主页 / 重建
+I confirm deleting the exact protected paths listed above	我确认删除上述列出的受保护精确路径
+IDA Pro 4-layer backend status & headless idalib inspection	IDA Pro 四层后端状态与无头 idalib 分析
+Include expired	包含已过期
+Include stale	包含已陈旧
+Inspect Android package manifest, NSC & static JNI	解析 Android 清单、网络安全配置与静态 JNI
+Inspect, diff, repack, resign & verify APK / Split APK artifacts	解析、对比、重打包、重签名与验证 APK / Split APK 产物
+Inspect, validate & guard-patch Dalvik DEX bytecode	解析、校验并安全修补 Dalvik DEX 字节码
+Inspect, validate, and diff binary samples with Kaitai Struct (.ksy)	使用 Kaitai Struct (.ksy) 解析、校验与对比二进制样本
+Install plan	安装计划
+Knowledge	知识库
+Linked evidence	关联证据
+List runtime sessions	列出运行时会话
+List workspace artifacts	列出工作区产物
+Manage knowledge lifecycle	管理知识生命周期
+Mark audited stale records	标记已审计的陈旧记录
+Mark expired	标记过期
+Missing:	缺失：
+Multi-backend deobfuscation (jadx / d810-ng / simplify / msynth / blackdex)	多后端反混淆（jadx / d810-ng / simplify / msynth / blackdex）
+Multi-step protocol state machine modeling, correlation extraction & replay	多步协议状态机建模、关联提取与重放
+Native debugger/decompiler MCP sessions (x64dbg / Ghidra / radare2)	原生调试器/反编译器 MCP 会话（x64dbg / Ghidra / radare2）
+Native devirtualization & lifting (Mergen / NoVmp)	原生反虚拟化与 IR 提升（Mergen / NoVmp）
+Negative search scope	负向搜索范围
+No active workflow	暂无活动工作流
+No dynamic events match the current filter.	当前筛选条件下无动态事件。
+No matching knowledge	未找到匹配的知识条目
+No runtime sessions registered	暂无已注册的运行时会话
+No tracked workspace artifacts yet.	暂无已跟踪的工作区产物。
+Note: install touches PATH or shell profile.	注意：安装将修改 PATH 或 Shell 配置文件。
+Only the exact relative paths listed below will be deleted from .cany/artifacts/:	仅会从 .cany/artifacts/ 中删除下方列出的精确相对路径：
+Open in Disassembly	在反汇编中打开
+Open in Hex	在十六进制中打开
+Open in Pseudo-C	在伪代码中打开
+Origin-allowlisted HTTP replay & differential response comparison	基于源白名单的 HTTP 重放与差分响应比对
+Plan or apply step recovery	规划或执行步骤恢复
+Plan reverse-engineering tool installation	生成逆向工具安装计划
+Plan runtime session restore	生成运行时会话恢复计划
+Prerequisites: {deps}	前置依赖：{deps}
+Preview and apply verified JNI bindings to project / Ghidra	预览并将已验证的 JNI 绑定写入项目 / Ghidra
+Preview install plan	预览安装计划
+Probe capabilities	探测能力矩阵
+Promote verified knowledge	沉淀已验证知识
+Protected	受保护
+Protected artifacts require an explicit written reason and confirmation of every listed path.	删除受保护产物必须填写书面理由，并逐一确认列出的路径。
+Proxy observation does not close the original acceptance criterion.	代理观察不能直接关闭原始验收条件。
+Reactivate	重新激活
+Reason (required)	原因（必填）
+Reason for deleting protected artifacts…	请填写删除受保护产物的原因…
+Record Evidence / Bind Workflow	记录证据 / 绑定工作流
+Record as Evidence / Bind Workflow	记录为证据 / 绑定工作流
+Record workflow step	记录工作流步骤
+Recovery plan	恢复计划
+Refresh capabilities	刷新能力矩阵
+Refresh sessions	刷新会话列表
+Refresh workflows	刷新工作流
+Refutes / invalidates evidence	证伪 / 使证据失效
+Refutes {n}	证伪 {n} 项
+Register build lineage	登记构建谱系
+Register runtime session	注册运行时会话
+Register workspace artifact	登记工作区产物
+Repair stripped/unpacked DEX CodeItems	修复脱壳/剥离后的 DEX CodeItem
+Restore now	立即恢复
+Restore plan	恢复方案
+Run approved tool installation plan	执行已批准的工具安装计划
+Runtime session events	运行时会话事件
+Runtime sessions	运行时会话
+Scope boundary: {boundary}	范围边界：{boundary}
+Search	搜索
+Search DEX classes, methods, fields & call graphs (DexKit)	检索 DEX 类、方法、字段与调用图（DexKit）
+Search keywords…	搜索关键词…
+Search knowledge	搜索知识库
+Selected: {opt}	已选：{opt}
+Show reverse-engineering capabilities	查看逆向工程能力矩阵
+Show workflow	查看工作流
+Source evidence:	来源证据：
+Steer	引导
+Steer running agent…	向运行中的智能体发送实时引导…
+Steering	实时引导
+Steps & acceptance criteria	步骤与验收条件
+Subagent: {id}	子智能体：{id}
+Subagents ({running} running / {total} total)	子智能体（{running} 运行中 / 共 {total} 个）
+Subagents ({total})	子智能体（共 {total} 个）
+Submit	提交
+Submit choice	提交选择
+Submitted: {val}	已提交：{val}
+Target format (e.g. apk, elf, pe, web)…	目标格式（如 apk、elf、pe、web）…
+Timeout {s}s · last {ts}	超时 {s} 秒 · 最近 {ts}
+Trace Android JNI RegisterNatives via Frida	通过 Frida 追踪 Android JNI RegisterNatives
+Trace JNI APIs via embedded MIT jnitrace-engine	通过内置 MIT jnitrace-engine 追踪 JNI API
+Trace native functions with bounded decoding via Frida	通过 Frida 有界解码追踪原生函数
+Triton symbolic trace replay (status / arch_info / replay)	Triton 符号执行轨迹重放（状态 / 架构 / 重放）
+Unbound	未绑定工作流
+Unidbg / Triton replay	Unidbg / Triton 重放
+Unidbg native emulation (status / scaffold / launch / call / stop)	Unidbg 原生模拟执行（状态 / 脚手架 / 启动 / 调用 / 停止）
+Unpack runtime DEX files via frida-dexdump	通过 frida-dexdump 转储运行时 DEX
+VMProtect memory dump & IAT repair (Windows x64)	VMProtect 内存转储与 IAT 修复（Windows x64）
+Verified conclusions and workflow recovery patterns promoted from evidence appear here.	由证据沉淀出的已验证结论与工作流恢复模式将显示在此处。
+Waive acceptance criterion	豁免验收条件
+Waiver reason: {reason}	豁免理由：{reason}
+Waive…	豁免…
+Waiving an acceptance criterion requires an explicit written reason and is recorded in the workflow audit log.	豁免验收条件必须填写明确书面理由，并记入工作流审计日志。
+Workspace artifacts	工作区产物
+by {id}	由 {id} 证伪
+{n} active	{n} 活动
+{n} stale	{n} 陈旧
+ABI	ABI 架构
+Affected steps ({n}): {list}	受影响步骤（{n}）：{list}
+All	全部
+Android native G0–G4 workflow orchestrator	Android 原生逆向 G0–G4 工作流编排器
+Auto-matched	自动命中
+Back to SKILL.md	返回 SKILL.md
+Build & Split APK lineage	构建与 Split APK 谱系
+Cancel subagent {id}	取消子智能体 {id}
+Cancellation requested	已请求取消
+Cancellation requested for {id}	已向 {id} 发送取消请求
+Clear the filter or place custom SKILL.md files in .agents/skills/ or ~/.craft-anything/skills/.	请清空筛选条件，或在 .agents/skills/ 或 ~/.craft-anything/skills/ 中放入自定义 SKILL.md。
+Configure	配置参数
+Copy page	复制当前页
+Copy path	复制路径
+Cyclic evidence link	循环证据引用
+Delivery scope	交付范围
+Derived from ({n})	推导来源（{n}）
+Dynamic reverse-engineering evidence normalizer & binder	动态逆向证据归一化与静态地址绑定
+Embedded built-in skill	内置技能文档
+Expand full artifact	展开完整输出产物
+Experiment scope	实验范围
+Gate blockers ({n})	门禁卡点（{n}）
+Goal	分析目标
+Inference chain ({n})	推理链（{n}）
+Initial acceptance criteria	初始验收条件
+Initial acceptance criteria (one per line)	初始验收条件（每行一条）
+Invalidated acceptance criteria ({n}): {list}	已失效验收条件（{n}）：{list}
+Invalidated builds ({n}): {list}	已失效构建（{n}）：{list}
+Invalidated evidence:	已失效证据：
+JavaScript hook preset library & generator	JavaScript Hook 预设库与生成器
+Lineage registered	谱系已登记
+Lines {start}–{end} of {total} · {size}	第 {start}–{end} 行（共 {total} 行）· {size}
+Multi-dimensional offline static triage	多维离线静态分诊
+New workflow	新建工作流
+Next page	下一页
+No blockers on this gate.	当前门禁无阻塞卡点。
+No build or Split APK lineage registered yet.	尚未登记构建或 Split APK 谱系。
+No matching tools	无匹配工具
+No skills match	无匹配技能
+No workflow steps or acceptance criteria were invalidated.	未发现受影响的工作流步骤或验收条件。
+Offline Android packer & protection fingerprinter	离线 Android 加固与保护指纹识别
+Offline security & secret scanner (mandatory redaction)	离线安全与密钥扫描（强制脱敏）
+Original SHA-256	原始样本 SHA-256
+Original SHA-256 is required.	必须填写原始样本 SHA-256。
+Page truncated to fit	本页已按体积上限截断
+Parent SHA-256	父产物 SHA-256
+Parent SHA-256 (optional, defaults to original)	父产物 SHA-256（可选，默认同原始样本）
+Patches: {active} active, {retired} retired	补丁：{active} 个生效，{retired} 个已退役
+Path to modified APK, Split APK base, or binary	修改后的 APK、Split APK 基础包或二进制路径
+Persistent browser reverse session manager	持久化浏览器逆向会话管理
+Previous page	上一页
+Read-only Windows host process/module/window observer	只读 Windows 宿主进程/模块/窗口观测
+References:	参考文档：
+Refresh skills	刷新技能列表
+Refutation cascade result	证伪级联检查结果
+Refutation cascade updated	证伪级联检查已更新
+Refute & cascade	证伪并级联检查
+Register lineage	登记谱系
+Requires Deep mode to run.	需要切换至深度模式后运行。
+Run reverse-engineering Python script	运行逆向工程 Python 脚本
+Run tool	运行工具
+Scope	作用域
+Search reverse tools	搜索逆向工具
+Search reverse tools...	搜索逆向工具...
+Search skills	搜索技能
+Search skills or references...	搜索技能或参考文档...
+Show all gates	显示全部阶段
+Skills	技能管理
+Spilled tool artifact	溢出工具输出产物
+Split APK package-set.json path	Split APK package-set.json 路径
+Split APK package-set.json path (optional)	Split APK package-set.json 路径（可选）
+Subagent details	子智能体详情
+Target artifact path	目标产物路径
+Target artifact path is required.	必须填写目标产物路径。
+Target kind	目标类型
+Task	任务
+This tool requires Deep mode. Switch to Deep mode in the title bar before running.	该工具需要深度模式。请先在顶部栏切换至深度模式再执行。
+Title	标题
+Tool trace ({n})	工具调用轨迹（{n}）
+Toolbox	逆向工具箱
+Try another keyword or clear the group filter.	请尝试其他关键词或清除分组筛选。
+Unknown tool: {id}	未知工具：{id}
+WebSocket frame capture observer & protocol analyzer	WebSocket 帧捕获观测与协议分析
+What should this workflow prove or recover?	此工作流需要证明或恢复什么目标？
+Windows Minidump & Linux ELF Core dump inspector	Windows Minidump 与 Linux ELF Core 转储分析
+Workflow created	工作流已创建
+Workflow goal	工作流目标
+Workflow title	工作流标题
+Workflow title is required.	必须填写工作流标题。
+e.g. Analyze APK signature verification	例如：分析 APK 签名校验流程
+e.g. Confirm JNI registration target\nVerify decrypted payload matches capture	例如：确认 JNI 动态注册目标\n验证解密载荷与抓包一致
+{done}/{total} steps	{done}/{total} 步骤
+{n} blocker(s)	{n} 个卡点
+{n} matched	{n} 项命中
+{n} splits	{n} 个分包
+Sessions	会话
+Triage	分诊
+Android	Android
+Native	原生
+Web	Web 协议
+Initial triage	初步分诊
+Manifest & headers	清单与文件头
+Deep static analysis	深度静态分析
+Dynamic verification	动态验证
+Delivery sign-off	交付签收
+Jump to gate	跳转至该阶段
+Workflow reactivated	工作流已重新激活
+Signed	已签名
+Unsigned	未签名
+Signature unknown	签名未知
+Verified	已验证
+Failed	已失败
+Unverified	未验证
+Runtime verified	运行时已验证
+Runtime failed	运行时验证失败
+Runtime pending	运行时待验证
+Split APK set	Split APK 套装
+Pending	待处理
+Proxy verified	代理验证
+Delivery not approved	交付未批准
+Satisfied	已满足
+Waived	已豁免
+Invalidated	已失效
+Invalidated by evidence	已被证据证伪
+Active	活动中
+Idle	空闲
+Stale	已陈旧
+Closed	已关闭
+Completed	已完成
+Skipped	已跳过
+Abandoned	已放弃
+Missing	缺失
+Drifted	已漂移
+Expired	已过期
+Disabled	已禁用
+Merged	已合并
+Verified conclusion	已验证结论
+Recovery pattern	恢复模式
+Target matched	目标已匹配
+Connected	已连接
+Configured	已配置
+Unsupported platform	当前平台不支持
+Built-in	内置
+User	用户目录
+Workspace	工作区
+Static candidate	静态候选
+Dynamic call observation	动态调用观测
+Algorithm recovery	算法恢复
+Independent reproduction	独立复现
+Original files	原始文件
+Our run	本地运行
+Earlier record	历史记录
+Outside service	外部服务
+Cancelling…	正在取消…
+Stopped	已停止
+Triage & security	分诊与安全
+Android / DEX / Frida / Unidbg	Android / DEX / Frida / Unidbg
+Native / IDA / VMP / Symbolic	原生 / IDA / VMP / 符号执行
+Web / Protocol / Format / Sandbox	Web 协议 / 格式 / 脚本沙箱
+Target triage	目标分诊
+Security & secret scan	安全与密钥扫描
+Android packer & protection scan	Android 加固与保护识别
+Crashdump / minidump inspect	崩溃转储 / Minidump 分析
+Behavior capabilities (capa)	行为能力识别（capa）
+Android package & manifest	Android 包与清单解析
+APK repackage & artifact	APK 重打包与产物校验
+DEX runtime unpack	DEX 运行时脱壳
+DEX class & call search	DEX 类与调用检索
+DEX CodeItem repair	DEX CodeItem 修复
+DEX bytecode patch	DEX 字节码补丁
+Frida JNI RegisterNatives	Frida JNI 动态注册追踪
+Frida JNI API trace	Frida JNI API 追踪
+Frida native functions	Frida 原生函数追踪
+JNI cross-reference enrich	JNI 交叉引用增强
+Unidbg native emulation	Unidbg 原生模拟执行
+Android native workflow plan	Android 原生工作流规划
+Record dynamic evidence	记录动态逆向证据
+ELF / LIEF inspect	ELF / LIEF 深度解析
+SO memory dump & repair	SO 内存转储与修复
+IDA Pro inspect	IDA Pro 深度分析
+Native debugger / MCP session	原生调试器 / MCP 会话
+Radare2 / Rizin inspect	Radare2 / Rizin 分析
+VMProtect dump & IAT repair	VMProtect 转储与 IAT 修复
+Native devirtualize (Mergen/NoVmp)	原生反虚拟化（Mergen/NoVmp）
+Triton symbolic replay	Triton 符号执行重放
+Instruction trace capture	指令轨迹采集
+Native algorithm recovery	原生算法恢复
+Binary & script deobfuscate	二进制与脚本反混淆
+Windows live observation	Windows 实时观测
+JavaScript hook presets	JavaScript Hook 预设
+Browser reverse session	浏览器逆向会话
+WebSocket traffic observe	WebSocket 流量观测
+Kaitai binary format inspect	Kaitai 二进制格式解析
+App traffic experiment	应用流量实验
+HTTP network replay	HTTP 网络重放
+Multi-step protocol sequence	多步协议序列建模
+Algorithm differential verify	算法差分验证
+Hermes / IL2CPP / Dart analyze	Hermes / IL2CPP / Dart 运行时分析
+Python analysis sandbox	Python 逆向分析沙箱
+Needs direct evidence	需要直接证据

@@ -155,6 +155,9 @@ pub enum ChatItem {
         evidence_id: Option<String>,
         /// The evidence record, once resolved from the session.
         evidence: Option<Box<Evidence>>,
+        /// Path to full tool output spilled to disk when output exceeded context budget.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_path: Option<PathBuf>,
     },
     /// A proof card on its own (no-AI mode, or shared from the workbench).
     Proof {
@@ -212,6 +215,12 @@ pub struct SubagentTrack {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// Ordered history of tool/progress steps observed from this subagent.
+    #[serde(default)]
+    pub tool_history: Vec<String>,
+    /// True once the user requested cancelling this subagent while waiting for it to settle.
+    #[serde(default)]
+    pub cancelling: bool,
     /// `None` while running; `Some(true)` succeeded, `Some(false)` stopped/failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_ok: Option<bool>,
@@ -219,6 +228,9 @@ pub struct SubagentTrack {
     pub summary: Option<String>,
     #[serde(default)]
     pub evidence_ids: Vec<String>,
+    /// Whether the user expanded this subagent's task/tool-history/evidence drawer.
+    #[serde(default)]
+    pub expanded: bool,
 }
 
 /// A saved item attached to the next chat message: the record it's in and, when one was picked,
@@ -255,10 +267,12 @@ pub enum RailKind {
     Resources,
     /// What studies already found, from the saved evidence (`core_evidence_groups_list`).
     Saved,
+    /// Visual reverse-engineering toolbox grouped by scenario (Goal 5–10 tools).
+    Toolbox,
 }
 
 impl RailKind {
-    pub const ALL: [RailKind; 9] = [
+    pub const ALL: [RailKind; 10] = [
         RailKind::Targets,
         RailKind::Functions,
         RailKind::Strings,
@@ -268,6 +282,7 @@ impl RailKind {
         RailKind::Modules,
         RailKind::Resources,
         RailKind::Saved,
+        RailKind::Toolbox,
     ];
 
     pub fn title(self) -> &'static str {
@@ -281,6 +296,7 @@ impl RailKind {
             RailKind::Modules => "Modules",
             RailKind::Resources => "Resources",
             RailKind::Saved => "Saved findings",
+            RailKind::Toolbox => "Toolbox",
         }
     }
 
@@ -295,6 +311,7 @@ impl RailKind {
             RailKind::Modules => "package",
             RailKind::Resources => "folder-open",
             RailKind::Saved => "history",
+            RailKind::Toolbox => "wrench",
         }
     }
 
@@ -316,6 +333,7 @@ impl RailKind {
             RailKind::Modules => &["js_app_map"],
             RailKind::Resources => &["native_pe_resources_list"],
             RailKind::Saved => &[craft_anything_engine::tools::evidence_groups::GROUPS_TOOL],
+            RailKind::Toolbox => &["triage"],
         }
     }
 }
@@ -383,6 +401,7 @@ pub enum RightTab {
     Unknowns,
     Workflow,
     Knowledge,
+    Skills,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -485,6 +504,18 @@ pub enum Modal {
         paths: Vec<String>,
         protected_paths: Vec<String>,
     },
+    /// Create a new G0–G4 workflow (`core_workflow_create`).
+    WorkflowCreate,
+    /// Register a derivative build or Split APK lineage (`core_workflow_lineage_register`).
+    WorkflowLineageRegister {
+        workflow_id: String,
+    },
+    /// Schema-driven parameter form launched from the visual Reverse-Engineering Toolbox.
+    ToolForm {
+        tool_id: String,
+    },
+    /// Paginated preview of a spilled tool output artifact on disk.
+    ArtifactPreview,
 }
 
 /// The command palette.

@@ -1205,6 +1205,22 @@ impl SubagentManager {
         SubagentCancelReport { cancelled, already_finished, not_found }
     }
 
+    /// Signal cancellation to a single running subagent without blocking (safe to call from UI
+    /// threads). Shares the exact same `stop` / `cancel` tokens as [`Self::cancel_tasks`].
+    /// Returns `true` when the subagent existed and was still running.
+    pub fn cancel_one(&self, subagent_id: &str) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = entries.get(subagent_id) else {
+            return false;
+        };
+        if entry.handoff.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return false;
+        }
+        entry.stop.stop();
+        entry.cancel.cancel();
+        true
+    }
+
     /// Signal cancellation to every tracked subagent without blocking (safe to call from
     /// [`crate::Conversation::stop`] on the UI thread).
     pub fn cancel_all(&self) {
@@ -1591,5 +1607,69 @@ mod tests {
         assert!(!is_forbidden_for_subagent("core_target_triage"));
         assert!(!is_forbidden_for_subagent("android_package_show"));
         assert!(!is_forbidden_for_subagent("native_layout_show"));
+    }
+
+    #[test]
+    fn cancel_one_signals_only_target_running_subagent() {
+        let mgr = SubagentManager::default();
+        let stop_a = Stop::default();
+        let cancel_a = CancelToken::default();
+        let stop_b = Stop::default();
+        let cancel_b = CancelToken::default();
+        let finished_handoff =
+            parse_subagent_handoff("sub_done".into(), "done".into(), SubagentStatus::Completed, Vec::new(), Vec::new(), "finished", &[], None, 1, 0);
+        {
+            let mut entries = mgr.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            entries.insert(
+                "sub_a".into(),
+                SubagentEntry {
+                    id: "sub_a".into(),
+                    name: "alpha".into(),
+                    skills: Vec::new(),
+                    allowed_toolsets: Vec::new(),
+                    stop: stop_a.clone(),
+                    cancel: cancel_a.clone(),
+                    handoff: Arc::new(Mutex::new(None)),
+                    handle: None,
+                    collected: false,
+                },
+            );
+            entries.insert(
+                "sub_b".into(),
+                SubagentEntry {
+                    id: "sub_b".into(),
+                    name: "beta".into(),
+                    skills: Vec::new(),
+                    allowed_toolsets: Vec::new(),
+                    stop: stop_b.clone(),
+                    cancel: cancel_b.clone(),
+                    handoff: Arc::new(Mutex::new(None)),
+                    handle: None,
+                    collected: false,
+                },
+            );
+            entries.insert(
+                "sub_done".into(),
+                SubagentEntry {
+                    id: "sub_done".into(),
+                    name: "done".into(),
+                    skills: Vec::new(),
+                    allowed_toolsets: Vec::new(),
+                    stop: Stop::default(),
+                    cancel: CancelToken::default(),
+                    handoff: Arc::new(Mutex::new(Some(finished_handoff))),
+                    handle: None,
+                    collected: false,
+                },
+            );
+        }
+
+        assert!(!mgr.cancel_one("sub_missing"));
+        assert!(!mgr.cancel_one("sub_done"));
+        assert!(mgr.cancel_one("sub_a"));
+        assert!(stop_a.is_stopped());
+        assert!(cancel_a.is_cancelled());
+        assert!(!stop_b.is_stopped());
+        assert!(!cancel_b.is_cancelled());
     }
 }

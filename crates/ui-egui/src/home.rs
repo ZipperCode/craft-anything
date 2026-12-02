@@ -217,6 +217,10 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                         Modal::Pin => crate::pins::pin_modal(app, ui, &mut close),
                         Modal::PinRename(root, id) => crate::pins::rename_modal(app, ui, root, *id, &mut close),
                         Modal::PinDelete(root, id) => crate::pins::delete_modal(app, ui, root, *id, &mut close),
+                        Modal::WorkflowCreate => crate::workflow_ui::create_workflow_modal(app, ui, &mut close),
+                        Modal::WorkflowLineageRegister { workflow_id } => {
+                            crate::workflow_ui::register_lineage_modal(app, ui, workflow_id, &mut close);
+                        }
                         Modal::WorkflowWaive { workflow_id, criterion_id, title, subject } => {
                             crate::workflow_ui::waive_modal(app, ui, workflow_id, criterion_id, title, subject, &mut close);
                         }
@@ -231,6 +235,8 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                         Modal::ProtectedArtifactClean { paths, protected_paths } => {
                             crate::workflow_ui::protected_artifact_clean_modal(app, ui, paths, protected_paths, &mut close);
                         }
+                        Modal::ArtifactPreview => crate::chat::artifact_preview_modal(app, ui, &mut close),
+                        Modal::ToolForm { tool_id } => crate::toolbox_ui::tool_form_modal(app, ui, tool_id, &mut close),
                         Modal::About => {
                             ui.label(RichText::new(format!("{} {}", tr("Version"), env!("CARGO_PKG_VERSION"))).color(t.text_dim));
                             ui.add_space(theme::space::MD);
@@ -253,11 +259,13 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
 /// The width a modal body asks for; the scroll area around it must reserve the same width.
 fn modal_width(modal: &Modal) -> f32 {
     match modal {
-        Modal::ExistingFiles | Modal::Pin | Modal::ProtectedArtifactClean { .. } => 560.0,
+        Modal::ArtifactPreview => 700.0,
+        Modal::ExistingFiles | Modal::Pin | Modal::ProtectedArtifactClean { .. } | Modal::ToolForm { .. } | Modal::WorkflowLineageRegister { .. } => 560.0,
         Modal::Engine(_)
         | Modal::Assets
         | Modal::Ghidra
         | Modal::NeedBuilder { .. }
+        | Modal::WorkflowCreate
         | Modal::WorkflowWaive { .. }
         | Modal::WorkflowDependencyApprove { .. } => 520.0,
         _ => 440.0,
