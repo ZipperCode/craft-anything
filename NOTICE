@@ -34,3 +34,9 @@ Unicode-3.0. Copyright © 2020-2024 Unicode, Inc. Its complete license and notic
 third-party licence bundle; the source and exact version are recorded in ATTRIBUTION.md.
 
 Builds made with craft-fonts (CRAFT_FONTS_DIR) also embed the fonts listed in ATTRIBUTION.md.
+
+Android analysis embedded thin workers (`crates/engines/workers/android/`):
+- apk-reverse (`dexutil.py`, `dex-patch-worker.py`, `apk-artifact-worker.py`, commit `bd6dd0c59ce1f9af75f1293ef9518fb6f5d28c6c`) — MIT License. Copyright (c) 2026 apk-reverse contributors.
+- jnitrace-engine v1.1.1 (`jnitrace-engine-bundle.js`, gitHead `463aab6ffdaf868a73490745979229174f9ee2bf`, https://github.com/chame1eon/jnitrace-engine) — MIT License. Copyright (c) 2019 chame1eon.
+- FART offline DEX CodeItem repair (`dex-repair-worker.py`) — Apache License, Version 2.0. Copyright 2019 hanbinglengyue (FART project) and contributors.
+- DexSearchBridge (`DexSearchBridge.java`) — Apache License, Version 2.0 thin runner interfacing with external LuckyPray/DexKit runtime (no LGPL core source bundled).

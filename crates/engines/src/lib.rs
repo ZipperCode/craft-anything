@@ -10,6 +10,7 @@ pub mod assets;
 pub mod capabilities;
 pub mod cdp;
 pub mod cutter;
+pub mod dex_workers;
 pub mod frida;
 pub mod game;
 pub mod gdb;
@@ -22,6 +23,7 @@ mod known_roots_tests;
 pub mod mcp_client;
 pub mod rizin;
 pub mod table;
+pub mod unidbg;
 pub mod version;
 #[cfg(feature = "wasm-plugins")]
 pub mod wasm_plugin;

@@ -122,6 +122,12 @@ pub mod gdb_tools;
 pub mod java_decompile_tools;
 pub mod radio_tools;
 pub mod rizin_session_tools;
+// Android deep package inspection, DEX unpack/repair/patch/search, APK artifact, Unidbg & Frida JNI tools.
+pub mod android_inspect_tools;
+pub mod apk_artifact_tools;
+pub mod dex_tools;
+pub mod frida_jni_tools;
+pub mod unidbg_tools;
 
 /// Every tool, in registration order.
 pub fn all() -> Vec<crate::ToolSpec> {
@@ -188,6 +194,11 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(radio_tools::specs());
     v.extend(cutter_tools::specs());
     v.extend(java_decompile_tools::specs());
+    v.extend(android_inspect_tools::specs());
+    v.extend(dex_tools::specs());
+    v.extend(apk_artifact_tools::specs());
+    v.extend(unidbg_tools::specs());
+    v.extend(frida_jni_tools::specs());
     v
 }
 

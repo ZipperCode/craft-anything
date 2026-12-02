@@ -147,3 +147,15 @@ Files only tests read; they are not shipped.
 | File | What | Source | Licence | How obtained |
 |---|---|---|---|---|
 | `crates/testkit/fixtures/unity_crunch/dxt1.crn`, `dxt5.crn` | 512×512 picture of Ferris the Rustacean as Unity's crunch fork writes it (DXT1, DXT5) | https://github.com/UniversalGameExtraction/texture2ddecoder, `resources/tests/textures/UNITYCRUNCH_DXT1.crn` and `UNITYCRUNCH_DXT5.crn` at commit 551fcbfbe86c05424ccc2ff942525c0ec7171d65 (added in its PR #1); sha256 `bfe5f953…84ef`, `5dc5e390…2735`. The picture: Ferris, https://rustacean.net, CC0 by Karen Rustad Tölva | MIT OR Apache-2.0 (the texture2ddecoder repository) | Downloaded unchanged and renamed |
+
+## Android embedded thin workers (`crates/engines/workers/android/`)
+
+Thin Python/Java/Frida-JS workers embedded via `include_str!` and materialized on demand into the managed engine store cache. No GPL/LGPL source code is vendored; external GPL/LGPL tools (`frida-dexdump`, LuckyPray/DexKit native core) remain strictly optional external executables.
+
+| File | What | Copyright | Source | Licence |
+|---|---|---|---|---|
+| `dexutil.py`, `dex-patch-worker.py`, `apk-artifact-worker.py` | Pure-Python Dalvik DEX reader/patcher and APK ZIP alignment/repack worker | Copyright (c) 2026 apk-reverse contributors | apk-reverse snapshot at commit `bd6dd0c59ce1f9af75f1293ef9518fb6f5d28c6c` | MIT |
+| `jnitrace-engine-bundle.js` | Bundled `jnitrace-engine` v1.1.1 Frida JNI tracing runtime | Copyright (c) 2019 chame1eon | https://github.com/chame1eon/jnitrace-engine (`gitHead: 463aab6ffdaf868a73490745979229174f9ee2bf`, npm tarball SHA1 `3549f6246c7bb41a8aa1f263672a04ac1b43d6b9`) | MIT |
+| `dex-repair-worker.py` | Offline Dalvik CodeItem restoration and DEX reconstruction worker | Copyright 2019 hanbinglengyue (FART project); Copyright 2026 reverse contributors | Adapted from FART offline repair workflow | Apache-2.0 |
+| `DexSearchBridge.java` | Thin reflection bridge for external LuckyPray/DexKit runtime | Craft Anything / reverse contributors | Clean Apache-2.0 wrapper (no LGPL DexKit core bundled) | Apache-2.0 |
+| `frida-worker.py`, `jni-api-metadata.json` | Frida session NDJSON worker and Android NDK JNI API metadata table | Craft Anything / reverse contributors | Clean-room NDK jni.h metadata & Frida helper | MIT OR Apache-2.0 |
