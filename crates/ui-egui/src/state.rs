@@ -409,6 +409,7 @@ pub enum BottomTab {
     #[default]
     Agent,
     Sessions,
+    Trace,
     Jobs,
     Log,
     /// Each agent's raw stream (#547), when Settings shows it.

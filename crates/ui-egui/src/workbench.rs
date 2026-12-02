@@ -574,18 +574,22 @@ fn center(app: &mut CraftApp, ui: &mut Ui) {
     ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, t.separator));
     egui::Frame::new().inner_margin(theme::pad::CARD).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        if app.view.active.is_none() && app.state.center != CenterTab::Result {
+        let has_network_diff = tab_is_network_with_diff(app);
+        if app.view.active.is_none() && app.state.center != CenterTab::Result && !has_network_diff {
             no_target(app, ui);
             return;
         }
         let tab = app.state.center;
-        if matches!(tab, CenterTab::Disassembly | CenterTab::PseudoC | CenterTab::Hex | CenterTab::Graph | CenterTab::Network) {
+        if matches!(tab, CenterTab::Disassembly | CenterTab::PseudoC | CenterTab::Hex | CenterTab::Graph | CenterTab::Network) && app.view.active.is_some() {
             re_quick_actions_bar(app, ui, tab);
             ui.add_space(theme::space::XS);
         }
         match tab {
             CenterTab::Result => result_view(app, ui),
-            CenterTab::Hex if !matches!(app.state.views.get(&tab), Some(Fill::Ready(_) | Fill::Value(_) | Fill::Loading)) => hex_view(app, ui),
+            CenterTab::Hex if !matches!(app.state.views.get(&tab), Some(Fill::Ready(_) | Fill::Value(_) | Fill::Loading)) => {
+                crate::kaitai_hex_ui::show_hex_with_kaitai(app, ui)
+            }
+            CenterTab::Network if crate::network_diff_ui::show_network_tab(app, ui) => {}
             _ => tool_view(app, ui, tab),
         }
     });
@@ -670,7 +674,7 @@ fn re_quick_actions_bar(app: &mut CraftApp, ui: &mut Ui, tab: CenterTab) {
     }
 }
 
-fn re_context_menu(ui: &mut Ui, picked: &mut Option<ReQuickAction>) {
+pub(crate) fn show_re_context_menu(ui: &mut Ui, picked: &mut Option<ReQuickAction>) {
     if ui.button(tr("Deep-analyze with Agent")).clicked() {
         *picked = Some(ReQuickAction::DeepAnalyze);
         ui.close();
@@ -805,7 +809,7 @@ fn code_view(ui: &mut Ui, code: &str, t: &Tokens) -> Option<(ReQuickAction, Opti
                     })
                     .inner;
                 let mut act = None;
-                resp.context_menu(|ui| re_context_menu(ui, &mut act));
+                resp.context_menu(|ui| show_re_context_menu(ui, &mut act));
                 if let Some(a) = act {
                     let addr = evidence_ui::parse_locator("address", line).and_then(|l| l.primary_address());
                     picked = Some((a, addr, None));
@@ -903,7 +907,7 @@ fn table(ui: &mut Ui, rows: &[Value], t: &Tokens) -> Option<(ReQuickAction, Opti
                 .response
                 .interact(egui::Sense::click());
             let mut act = None;
-            row_resp.context_menu(|ui| re_context_menu(ui, &mut act));
+            row_resp.context_menu(|ui| show_re_context_menu(ui, &mut act));
             if let Some(a) = act {
                 picked = Some((a, row_address(r), row_name(r)));
             }
@@ -912,95 +916,8 @@ fn table(ui: &mut Ui, rows: &[Value], t: &Tokens) -> Option<(ReQuickAction, Opti
     picked
 }
 
-/// The built-in hex view of the active target's bytes (works with no tools at all).
-fn hex_view(app: &mut CraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let Some(target) = app.view.active_target().cloned() else { return };
-    let bytes = target.bytes.clone();
-    if bytes.is_empty() {
-        widgets::empty_state(ui, "folder", "A folder has no bytes of its own", "Open one of the files inside it to see its bytes.");
-        return;
-    }
-    let goto_id = ui.id().with("hex-goto");
-    let mut goto: String = ui.data_mut(|d| d.get_temp::<String>(goto_id).unwrap_or_default());
-    let mut scroll_to: Option<usize> = None;
-    if let Some(off) = app.state.hex_jump_offset.take() {
-        let clamped = (off as usize).min(bytes.len().saturating_sub(1));
-        scroll_to = Some(clamped / 16);
-        app.state.hex_selected_offset = Some(clamped as u64);
-        goto = format!("0x{clamped:x}");
-    }
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{} · {}", target.name, crate::human_bytes(bytes.len()))).font(theme::medium(theme::CAPTION)));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut goto)
-                    .hint_text(tr("Go to offset (0x…)"))
-                    .desired_width(150.0)
-                    .font(theme::mono(theme::CODE))
-                    .frame(widgets::text_field_frame_compact(&t)),
-            );
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let s = goto.trim().trim_start_matches("0x").trim_start_matches("0X");
-                if let Ok(off) = usize::from_str_radix(s, 16) {
-                    scroll_to = Some(off / 16);
-                    app.state.hex_selected_offset = Some(off as u64);
-                }
-            }
-        });
-    });
-    ui.data_mut(|d| d.insert_temp(goto_id, goto));
-    ui.add_space(theme::space::SM);
-    let rows = bytes.len().div_ceil(16);
-    let row_h = 18.0;
-    let mut hex_action: Option<(ReQuickAction, u64)> = None;
-    let selected_row = app.state.hex_selected_offset.map(|o| (o as usize) / 16);
-    egui::Frame::new().fill(t.code_bg).corner_radius(t.r()).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
-        let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
-        if let Some(r) = scroll_to {
-            area = area.vertical_scroll_offset(r as f32 * (row_h + ui.spacing().item_spacing.y));
-        }
-        area.show_rows(ui, row_h, rows, |ui, range| {
-            for row in range {
-                let start = row * 16;
-                let Some(chunk) = bytes.get(start..(start + 16).min(bytes.len())) else { continue };
-                let mut job = egui::text::LayoutJob::default();
-                let f = theme::mono(theme::CODE);
-                let row_col = if selected_row == Some(row) { t.accent_ink } else { t.text_faint };
-                job.append(&format!("{start:08x}  "), 0.0, egui::TextFormat { font_id: f.clone(), color: row_col, ..Default::default() });
-                for (i, b) in chunk.iter().enumerate() {
-                    let col = if *b == 0 {
-                        t.text_faint
-                    } else if b.is_ascii_graphic() {
-                        t.text
-                    } else {
-                        t.accent_ink
-                    };
-                    let sep = if i == 7 { "  " } else { " " };
-                    job.append(&format!("{b:02x}{sep}"), 0.0, egui::TextFormat { font_id: f.clone(), color: col, ..Default::default() });
-                }
-                for i in chunk.len()..16 {
-                    job.append(if i == 7 { "    " } else { "   " }, 0.0, egui::TextFormat { font_id: f.clone(), color: t.text, ..Default::default() });
-                }
-                let ascii: String = chunk.iter().map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '·' }).collect();
-                job.append(&format!(" {ascii}"), 0.0, egui::TextFormat { font_id: f.clone(), color: t.text_dim, ..Default::default() });
-                let resp = ui.add(egui::Label::new(job).sense(egui::Sense::click()));
-                if resp.clicked() {
-                    app.state.hex_selected_offset = Some(start as u64);
-                }
-                let mut act = None;
-                resp.context_menu(|ui| re_context_menu(ui, &mut act));
-                if let Some(a) = act {
-                    app.state.hex_selected_offset = Some(start as u64);
-                    hex_action = Some((a, start as u64));
-                }
-            }
-        });
-    });
-    if let Some((action, off)) = hex_action {
-        let ctx = active_re_context(app, CenterTab::Hex, Some(format!("0x{off:x}")), None);
-        app.trigger_re_quick_action(action, ctx);
-    }
+fn tab_is_network_with_diff(app: &CraftApp) -> bool {
+    app.state.center == CenterTab::Network && app.view.ledger.iter().any(|e| crate::network_diff_ui::is_network_diff_operation(&e.operation))
 }
 
 fn result_view(app: &mut CraftApp, ui: &mut Ui) {
@@ -1038,10 +955,12 @@ fn evidence_view(app: &mut CraftApp, ui: &mut Ui, e: &craft_anything_engine::evi
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ev_action = evidence_ui::proof_card_with_ledger(ui, e, &app.view.ledger, true, true, invalidated_by);
         ui.add_space(theme::space::MD);
-        if let Some(code) = code_text(&e.result) {
-            let _ = code_view(ui, code, t);
-        } else {
-            json_tree(ui, "result", &e.result, 0);
+        if !crate::report_cards_ui::show_result_body(app, ui, e, t) {
+            if let Some(code) = code_text(&e.result) {
+                let _ = code_view(ui, code, t);
+            } else {
+                json_tree(ui, "result", &e.result, 0);
+            }
         }
     });
     if let Some(action) = ev_action {
@@ -1256,8 +1175,8 @@ fn bottom(app: &mut CraftApp, ui: &mut Ui) {
         if !app.state.show_raw && app.state.bottom == BottomTab::Raw {
             app.state.bottom = BottomTab::Agent;
         }
-        let mut tabs = vec![("bot", "Agent"), ("radar", "Sessions"), ("activity", jobs_title.as_str()), ("terminal", "Log")];
-        let mut kinds = vec![BottomTab::Agent, BottomTab::Sessions, BottomTab::Jobs, BottomTab::Log];
+        let mut tabs = vec![("bot", "Agent"), ("radar", "Sessions"), ("zap", "Trace"), ("activity", jobs_title.as_str()), ("terminal", "Log")];
+        let mut kinds = vec![BottomTab::Agent, BottomTab::Sessions, BottomTab::Trace, BottomTab::Jobs, BottomTab::Log];
         if app.state.show_raw {
             tabs.push(("braces", "Raw"));
             kinds.push(BottomTab::Raw);
@@ -1289,6 +1208,7 @@ fn bottom(app: &mut CraftApp, ui: &mut Ui) {
     match app.state.bottom {
         BottomTab::Agent => chat::conversation(app, ui, true),
         BottomTab::Sessions => crate::sessions_ui::show(app, ui),
+        BottomTab::Trace => crate::trace_ui::show(app, ui),
         BottomTab::Jobs => jobs(app, ui),
         BottomTab::Log => log_view(app, ui),
         BottomTab::Raw => crate::raw_view::show(app, ui),

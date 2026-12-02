@@ -197,6 +197,15 @@ const ACTIONS: &[Action] = &[
     a("open_artifact_preview",      "preview a spilled tool output artifact in a modal",         UiOnly("a paginated UI viewer for spilled tool output; headless callers read the file via read_tool_artifact")),
     a("open_toolbox_tool",          "open a reverse-engineering tool parameter form from Toolbox", Cli("tool <id>")),
     a("refresh_skills",             "load built-in, user and workspace skills in the Skills tab", UiOnly("loads the skill catalog view; headless callers inspect skills via skill_reference_read")),
+
+    // ---- Reverse-engineering Workbench (Goal 12: Kaitai-Hex linkage, Protocol/Algorithm diff, Trace stream, Report cards) -
+    a("Workbench › Hex › Kaitai structure tree",       "inspect binary fields beside Hex with bidirectional byte highlighting", Tool(&["format_kaitai_inspect"])),
+    a("Workbench › Network › Protocol replay & diff",  "compare baseline and replay HTTP requests, headers, query and bodies", Tool(&["network_replay", "protocol_sequence", "runtime_captures_compare"])),
+    a("Workbench › Result › Algorithm verification matrix", "review finite-vector differential verification metrics and counterexamples", Tool(&["algorithm_verify"])),
+    a("Workbench › Trace › Dynamic trace stream",      "filter live Frida, instruction and dynamic evidence traces with address jump", Tool(&["frida_jni_register", "frida_jni_trace", "frida_native_functions", "instruction_trace", "reverse_dynamic_evidence"])),
+    a("toggle_trace_pause",                            "pause or resume ingesting new trace records in the Trace panel", UiOnly("pausing the UI trace viewport does not stop headless evidence recording")),
+    a("clear_trace_view",                              "clear currently displayed trace entries without modifying the evidence ledger", UiOnly("viewport-only clear; underlying evidence remains intact for headless callers")),
+    a("Workbench › Result › Reverse-engineering report cards", "view structured capa, triage, security scan and DroidASC cards with raw JSON toggle", Tool(&["capability_capa_inspect", "triage", "security_scan", "droidasc"])),
 ];
 
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.

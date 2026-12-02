@@ -2063,3 +2063,120 @@ Algorithm differential verify	算法差分验证
 Hermes / IL2CPP / Dart analyze	Hermes / IL2CPP / Dart 运行时分析
 Python analysis sandbox	Python 逆向分析沙箱
 Needs direct evidence	需要直接证据
+Trace	追踪
++{n} trailing	+{n} 未解析尾部字节
+Actual (Candidate)	实际输出（候选实现）
+Addresses:	命中地址：
+Algorithm differential verification	算法差分验证
+Algorithm verification report payload is missing.	缺少算法验证报告数据。
+Android hardening fingerprint (DroidASC)	Android 加固指纹（DroidASC）
+Baseline	基准
+Baseline vs Replay comparison	基准与重放对照
+Body diff	响应体差异
+Capability analysis (capa)	行为能力分析（capa）
+Chunk entropy distribution	分块香农熵分布
+Clear view	清空视图
+Collapse field	折叠字段
+Counterexample	反例
+Credentials redacted	凭据已脱敏
+Detected packers:	检出的加固壳：
+Detected protection indicators	检出的保护特征
+Dynamic trace stream	实时动态追踪流
+Expand field	展开字段
+Expected (Oracle)	期望输出（基准）
+Failed: {n}	失败：{n}
+Field	字段
+Filter Kaitai fields	过滤 Kaitai 字段
+Filter fields…	过滤字段…
+Filter trace by function or JNI class	按函数或 JNI 类名过滤追踪
+Filter trace by keyword	按关键词过滤追踪
+Filter trace by module	按模块名过滤追踪
+Finite-vector scope — not a whole-domain proof	有限向量验证范围——非全域数学证明
+Function / JNI class…	函数 / JNI 类名…
+Go to offset	跳转到偏移
+Hide Kaitai tree	隐藏 Kaitai 树
+Input vector	输入向量
+Inspect in Hex	在 Hex 中查看
+Invalid	无效
+JSON pointer	JSON 指针
+Jump to Disassembly	跳转反汇编
+Jump to Hex	跳转 Hex
+Jump to Pseudo-C	跳转伪代码
+Kaitai field	Kaitai 字段
+Kaitai structure tree	Kaitai 结构树
+Keyword…	关键词…
+Left capture	左侧捕获
+MITRE ATT&CK	MITRE ATT&CK
+Malware Behavior Catalog (MBC)	恶意行为目录（MBC）
+Match rate: {pct}%	命中率：{pct}%
+Missing dependency	缺少依赖
+Module…	模块名…
+No Kaitai parse yet	尚无 Kaitai 解析结果
+No baseline replay payload present.	缺少基准重放数据。
+No dynamic trace entries yet	尚无动态追踪条目
+No replay variant recorded (baseline only).	未记录重放变体（仅含基准请求）。
+No security findings above the configured severity threshold.	未发现达到当前严重度阈值的安全问题。
+No vectors match the current filter.	当前筛选条件下无匹配测试向量。
+Open Kaitai form	打开 Kaitai 表单
+Open spilled capa report	预览溢出的 capa 报告
+Other capabilities	其他行为能力
+Packing / encryption alert	加壳 / 加密告警
+Pass	通过
+Passed: {n}	通过：{n}
+Protocol FSM validation	协议状态机校验
+Protocol replay & diff	协议重放与差分
+Protocol sequence	协议序列
+Query parameters	Query 参数
+Raw JSON	原始 JSON
+Recommended next tools	推荐下一步工具
+Recommended skills	推荐 Skill
+Recommended unpack & analysis tools	推荐脱壳与分析工具
+Redacted	已脱敏
+Replay	重放
+Request headers	请求头
+Response body preview	响应体预览
+Response headers	响应头
+Restore cleared	恢复已清空项
+Resume	继续捕获
+Right capture	右侧捕获
+Risk signals	风险信号
+Run Kaitai inspect	运行 Kaitai 解析
+Run format_kaitai_inspect with a .ksy definition to inspect binary fields beside the Hex view.	使用 .ksy 定义运行 format_kaitai_inspect，即可在 Hex 视图旁联动检视二进制字段。
+Run frida_jni_register, frida_jni_trace, frida_native_functions, instruction_trace or reverse_dynamic_evidence to stream runtime events here.	运行 frida_jni_register、frida_jni_trace、frida_native_functions、instruction_trace 或 reverse_dynamic_evidence 即可在此实时查看动态追踪流。
+Run network replay	运行网络重放
+Run protocol sequence	运行协议序列
+Runtime captures comparison	运行时捕获对比
+Secrets redacted	密钥已脱敏
+Shannon entropy	香农熵
+Show Kaitai tree	显示 Kaitai 树
+Show failures only	仅看失败反例
+Show ignored JSON pointer diffs	显示已忽略的 JSON 指针差异
+Show raw JSON	查看原始 JSON
+Show structured card	查看结构化卡片
+Signature	签名相关
+Status	状态
+Stripped	已去符号
+Structured report	结构化报告
+Target triage profile	目标画像概览
+Test vector matrix	测试向量对照表
+The latest Kaitai record has no parsed field ranges. Run parse or validate on a binary sample.	最近一次 Kaitai 记录不含字段偏移树，请对二进制样本执行 parse 或 validate。
+Total: {n}	总计：{n}
+Truncated	已截断
+Valid	有效
+Vector	测试向量
+proves_whole_domain_equivalence=false	proves_whole_domain_equivalence=false（仅限已测有限向量）
+whole_domain=true	whole_domain=true
+{f} file(s), {s} string(s)	{f} 个文件，{s} 条字符串
+{high}/{total} high-entropy chunks	{high}/{total} 个高熵分块
+{n} DEX	{n} 个 DEX
+{n} changed	{n} 项变更
+{n} dependency edge(s)	{n} 条依赖边
+{n} events	{n} 条事件
+{n} fields	{n} 个字段
+{n} findings	{n} 条发现
+{n} match(es)	{n} 处命中
+{n} matches	{n} 处匹配
+{n} native libs	{n} 个原生库
+{n} rules	{n} 条规则
+{n} sections	{n} 个节区
+{n} step(s)	{n} 个步骤

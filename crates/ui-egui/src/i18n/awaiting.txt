@@ -415,3 +415,121 @@ e.g. Confirm JNI registration target\nVerify decrypted payload matches capture
 {n} matched
 {n} splits
 Needs direct evidence
++{n} trailing
+Actual (Candidate)
+Addresses:
+Algorithm differential verification
+Algorithm verification report payload is missing.
+Android hardening fingerprint (DroidASC)
+Baseline
+Baseline vs Replay comparison
+Body diff
+Capability analysis (capa)
+Chunk entropy distribution
+Clear view
+Collapse field
+Counterexample
+Credentials redacted
+Detected packers:
+Detected protection indicators
+Dynamic trace stream
+Expand field
+Expected (Oracle)
+Failed: {n}
+Field
+Filter Kaitai fields
+Filter fields…
+Filter trace by function or JNI class
+Filter trace by keyword
+Filter trace by module
+Finite-vector scope — not a whole-domain proof
+Function / JNI class…
+Go to offset
+Hide Kaitai tree
+Input vector
+Inspect in Hex
+Invalid
+JSON pointer
+Jump to Disassembly
+Jump to Hex
+Jump to Pseudo-C
+Kaitai field
+Kaitai structure tree
+Keyword…
+Left capture
+MITRE ATT&CK
+Malware Behavior Catalog (MBC)
+Match rate: {pct}%
+Missing dependency
+Module…
+No Kaitai parse yet
+No baseline replay payload present.
+No dynamic trace entries yet
+No replay variant recorded (baseline only).
+No security findings above the configured severity threshold.
+No vectors match the current filter.
+Open Kaitai form
+Open spilled capa report
+Other capabilities
+Packing / encryption alert
+Pass
+Passed: {n}
+Protocol FSM validation
+Protocol replay & diff
+Protocol sequence
+Query parameters
+Raw JSON
+Recommended next tools
+Recommended skills
+Recommended unpack & analysis tools
+Redacted
+Replay
+Request headers
+Response body preview
+Response headers
+Restore cleared
+Resume
+Right capture
+Risk signals
+Run Kaitai inspect
+Run format_kaitai_inspect with a .ksy definition to inspect binary fields beside the Hex view.
+Run frida_jni_register, frida_jni_trace, frida_native_functions, instruction_trace or reverse_dynamic_evidence to stream runtime events here.
+Run network replay
+Run protocol sequence
+Runtime captures comparison
+Secrets redacted
+Security & secret scan
+Shannon entropy
+Show Kaitai tree
+Show failures only
+Show ignored JSON pointer diffs
+Show raw JSON
+Show structured card
+Signature
+Static candidate
+Status
+Stripped
+Structured report
+Target triage profile
+Test vector matrix
+The latest Kaitai record has no parsed field ranges. Run parse or validate on a binary sample.
+Total: {n}
+Truncated
+Valid
+Vector
+proves_whole_domain_equivalence=false
+whole_domain=true
+{f} file(s), {s} string(s)
+{high}/{total} high-entropy chunks
+{n} DEX
+{n} changed
+{n} dependency edge(s)
+{n} events
+{n} fields
+{n} findings
+{n} match(es)
+{n} matches
+{n} native libs
+{n} rules
+{n} sections
+{n} step(s)

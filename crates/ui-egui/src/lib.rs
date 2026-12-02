@@ -25,12 +25,14 @@ mod icon_data;
 pub mod icons;
 pub mod jobs;
 pub mod just_ask;
+pub mod kaitai_hex_ui;
 pub mod knowledge_ui;
 pub mod make;
 pub mod manage;
 #[cfg(target_os = "macos")]
 pub mod menu;
 pub mod model_pick;
+pub mod network_diff_ui;
 pub mod palette;
 pub mod paste;
 pub mod pins;
@@ -38,6 +40,7 @@ pub mod project;
 pub mod prompt_box;
 pub mod raw_view;
 pub mod report;
+pub mod report_cards_ui;
 pub mod schema_form;
 pub mod sessions_ui;
 pub mod settings_ui;
@@ -48,6 +51,7 @@ pub mod state;
 pub mod theme;
 pub mod titlebar;
 pub mod toolbox_ui;
+pub mod trace_ui;
 pub mod usage;
 pub mod widgets;
 pub mod workbench;
@@ -778,6 +782,14 @@ pub struct CraftApp {
     pub skills: skills_ui::SkillsPanelState,
     /// Spilled tool output artifact preview modal state.
     pub artifact_preview: chat::ArtifactPreviewState,
+    /// Hex <-> Kaitai structure tree bidirectional selection state.
+    pub kaitai_hex: kaitai_hex_ui::KaitaiHexState,
+    /// Protocol replay / sequence diff & algorithm verification matrix state.
+    pub network_diff: network_diff_ui::NetworkDiffState,
+    /// Bottom-dock dynamic trace stream filter / pause / clear state.
+    pub trace: trace_ui::TracePanelState,
+    /// Center Result tab specialized reverse-engineering report cards state.
+    pub report_cards: report_cards_ui::ReportCardsState,
 }
 
 impl CraftApp {
@@ -910,6 +922,10 @@ impl CraftApp {
             toolbox: Default::default(),
             skills: Default::default(),
             artifact_preview: Default::default(),
+            kaitai_hex: Default::default(),
+            network_diff: Default::default(),
+            trace: Default::default(),
+            report_cards: Default::default(),
         };
         // A config.toml that couldn't be read or set aside is said here, where the person is
         // looking, and not only in the log: every save is refused until it's fixed.
@@ -2026,12 +2042,23 @@ impl CraftApp {
         if let Some(tgt) = self.view.active_target() {
             let path_str = tgt.path.display().to_string();
             for f in &fields {
-                if matches!(f.name.as_str(), "input_path" | "target_path" | "apk_path" | "path" | "binary_path" | "file_path" | "dex_path") {
+                if matches!(f.name.as_str(), "input_path" | "target_path" | "apk_path" | "path" | "binary_path" | "file_path" | "dex_path" | "sample_path") {
                     self.toolbox.form_values.insert(f.name.clone(), path_str.clone());
                 }
             }
         }
         self.state.modal = Some(state::Modal::ToolForm { tool_id: tool_id.to_string() });
+    }
+
+    /// Pause or resume ingesting newly arriving dynamic trace entries in the bottom Trace panel.
+    pub fn toggle_trace_pause(&mut self) {
+        let next = !self.trace.paused;
+        self.trace.set_paused(next, &self.view.ledger);
+    }
+
+    /// Clear currently displayed trace entries in the bottom Trace panel without mutating the Evidence Ledger.
+    pub fn clear_trace_view(&mut self) {
+        self.trace.clear_view(&self.view.ledger);
     }
 
     /// Reload the merged Skill catalog (`Workspace > User > Builtin`) on a background worker thread.
